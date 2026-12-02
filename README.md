@@ -384,6 +384,13 @@ settle -- every claim that needs a running Hyprland session to confirm.
 purpose, one at a time, and fails if the suite stays green. A test that
 survives the removal of the thing it tests was never testing it.
 
+## Support & Zaps
+
+If you find this project useful, sats and Nostr zaps are always appreciated:
+
+- **Lightning / BIP-353:** `₿kiwiappeal50@phoenixwallet.me`
+- **Nostr:** [`npub1lg7fsn24xm47yx7yr7xl2wgwjw2wcn06daxtverq068dtgwkd98sf6ge63`](https://njump.me/npub1lg7fsn24xm47yx7yr7xl2wgwjw2wcn06daxtverq068dtgwkd98sf6ge63)
+
 ## License
 
 MIT. See `LICENSE`.
