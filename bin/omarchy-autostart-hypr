@@ -81,6 +81,7 @@ IFS=$' \t\n'
 # Named here rather than resolved per call so the list is auditable in one
 # place; test/run-tests.sh requires this block to be complete and requires no
 # bare tool name to survive anywhere in this file's code.
+readonly CMP=/usr/bin/cmp
 readonly HEAD=/usr/bin/head
 readonly JQ=/usr/bin/jq
 readonly MKTEMP=/usr/bin/mktemp
@@ -182,6 +183,16 @@ cmd_read() {
         if [[ -f "$path" && -r "$path" ]]; then
             if mtime="$("$STAT" -c %Y "$path" 2>/dev/null)" && [[ "$mtime" =~ ^[0-9]+$ ]]; then
                 read_bounded "$path" "$TMPFILE"
+                # jq replaces invalid UTF-8 with U+FFFD. Never attach a raw
+                # fingerprint to lossy text: a later edit could then rewrite
+                # unrelated login commands. Prove that the JSON string's
+                # UTF-8 bytes round-trip exactly before exposing any snapshot.
+                # -j preserves trailing newlines and embedded NULs; pipefail
+                # also refuses a failed jq/cmp rather than blessing its output.
+                if ! "$JQ" -nj --rawfile c "$TMPFILE" '$c' \
+                    | "$CMP" -s -- "$TMPFILE" -; then
+                    err "unreadable" "$path is not lossless UTF-8; save it as UTF-8 before editing (a truncated read may split a character)"
+                fi
                 # This is the snapshot token used by the writer. Hash the
                 # scratch copy, not the pathname: content, line numbers and
                 # token then describe exactly the same bytes even if another

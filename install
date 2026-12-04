@@ -69,6 +69,7 @@ PLUGINS_REAL=""
 remove_scratch() {
     local path="${1:-}" real base parent
     [[ -n "$path" && "$path" != "/" ]] || return 0
+    [[ ! -L "$path" ]] || { echo "error: refusing to remove scratch symlink $path" >&2; return 1; }
     [[ -d "$path" ]] || return 0
     [[ -n "$PLUGINS_REAL" ]] || { echo "error: refusing to remove $path -- no resolved plugins directory to check it against" >&2; return 1; }
     real="$(realpath -m -- "$path")"
@@ -91,23 +92,55 @@ remove_scratch() {
 # succeeds would otherwise report success for a failed install.
 STAGE=""
 OLD=""
+move_exact() {
+    local src="$1" dst="$2" identity
+    [[ ! -e "$dst" && ! -L "$dst" ]] || return 1
+    identity="$(stat -c '%d:%i' -- "$src")" || return 1
+    mv -T -n -- "$src" "$dst" || return 1
+    # mv -n may return success without moving. Verify identity at the exact
+    # destination, not merely the existence of some directory at that name.
+    [[ ! -e "$src" && ! -L "$src" && ! -L "$dst" ]] \
+        && [[ "$(stat -c '%d:%i' -- "$dst")" == "$identity" ]]
+}
 cleanup() {
     local status=$?
-    if [[ -n "$OLD" && -d "$OLD/previous" && ! -e "$TARGET" ]]; then
-        mv -- "$OLD/previous" "$TARGET" 2>/dev/null \
-            && echo "install failed; the previous version was put back at $TARGET" >&2
+    trap - EXIT
+    if [[ -n "$OLD" && -e "$OLD/previous" ]]; then
+        if move_exact "$OLD/previous" "$TARGET"; then
+            echo "install failed; the previous version was put back at $TARGET" >&2
+        else
+            echo "error: previous installation preserved at $OLD/previous; restore it manually after checking $TARGET" >&2
+        fi
     fi
     remove_scratch "$STAGE" || true
-    remove_scratch "$OLD" || true
+    # Never discard the only recoverable installation after a failed restore
+    # or an overlapping, non-cooperating operation that occupied TARGET.
+    if [[ -n "$OLD" && ! -e "$OLD/previous" && ! -L "$OLD/previous" ]]; then
+        remove_scratch "$OLD" || true
+    fi
     exit "$status"
 }
+
+mkdir -p "$PLUGINS"
+PLUGINS_REAL="$(realpath -m -- "$PLUGINS")"
+PLUGINS="$PLUGINS_REAL"
+TARGET="$PLUGINS/$ID"
+# Shared with uninstall. Keep the lock inode permanently: unlinking it would
+# let a third process acquire a new lock while a waiter holds the old one.
+exec {LOCK_FD}>>"$PLUGINS/.smartalb-autostart-install.lock"
+flock -x "$LOCK_FD"
+if [[ -L "$TARGET" || ( -e "$TARGET" && ! -d "$TARGET" ) ]]; then
+    echo "error: refusing to replace non-directory or symlink $TARGET" >&2
+    exit 1
+fi
 
 if [[ "$SOURCE" == "$TARGET" ]]; then
     echo "Already in place at $TARGET -- nothing to copy."
 else
-    mkdir -p "$PLUGINS"
-    PLUGINS_REAL="$(realpath -m -- "$PLUGINS")"
     trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     STAGE="$(mktemp -d "$PLUGINS/.$ID.new.XXXXXX")"
     # An explicit list, not a wildcard: test/ is a development harness that
@@ -148,9 +181,9 @@ else
     # that already exists has no gap at all.
     if [[ -e "$TARGET" ]]; then
         OLD="$(mktemp -d "$PLUGINS/.$ID.old.XXXXXX")"
-        mv -- "$TARGET" "$OLD/previous"
+        move_exact "$TARGET" "$OLD/previous"
     fi
-    mv -- "$STAGE" "$TARGET"
+    move_exact "$STAGE" "$TARGET"
     STAGE=""
     remove_scratch "$OLD"
     OLD=""

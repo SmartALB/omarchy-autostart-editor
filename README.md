@@ -117,6 +117,12 @@ Saving an entry without changing its command or delay is a no-op: the panel
 says there is nothing to save and does not start the writer, create a backup,
 or change the file's timestamp.
 
+The reader refuses a snapshot that cannot round-trip through its JSON string
+without changing a byte (invalid UTF-8, including a character split by the
+64 KiB read cap). It reports an unreadable-file error and changes nothing.
+Save non-UTF-8 files as UTF-8 in your editor before using the panel; valid
+Unicode, including literal replacement characters, is preserved.
+
 Four things stand between a change and your next login:
 
 1. The new file content is produced by a **pure function** in `Model.js` -- old
@@ -161,6 +167,8 @@ reloads nothing.
   before it is written. `luac5.1` ships with `lua51`; `/usr/bin/luac` and
   `/usr/bin/luac5.4` are accepted as fallbacks, each verified by running it
   rather than by trusting its name.
+- **`cmp`** for the reader's byte-exact UTF-8 round-trip check, and **`flock`**
+  for serializing the developer install/uninstall scripts.
 - **`realpath`**, and it is worth naming on its own because it is
   load-bearing for a refusal rather than a convenience: `install` and
   `uninstall` resolve a path with `realpath -m` and then require the result to
@@ -304,7 +312,12 @@ Omarchy's own plugin screen.
 **An upgrade replaces that directory rather than copying into it**, so a file
 this plugin no longer ships cannot survive in your installed copy. The new
 content is built in a scratch directory beside the target and renamed into
-place; if anything goes wrong in between, the previous version is put back.
+place. The developer install and uninstall scripts share a persistent lock,
+and renames refuse an occupied destination rather than nesting or overwriting.
+If publication fails, the installer tries to put the previous version back.
+If restoration also fails or the destination is occupied, it retains the
+previous installation under `.smartalb.autostart.old.*/previous` beside the
+target and prints its exact recovery path. It does not delete that copy.
 
 ### Removal
 
@@ -319,7 +332,11 @@ to exactly that directory -- and leaves the bar entry for
 are in your own `autostart.lua` and keep working without the plugin; the
 backups it took, if any, are beside it as
 `autostart.lua.smartalb-autostart.*.bak` and are left for you to keep or
-delete.
+delete. The developer uninstaller also leaves installer scratch/recovery
+directories alone: a matching name does not prove a directory is disposable.
+The shared `.smartalb-autostart-install.lock` file is retained intentionally;
+removing it while an operation is running would break serialization. These
+locks coordinate these developer scripts, not Omarchy's own plugin manager.
 
 ## Where your data lives
 
@@ -377,6 +394,7 @@ settle -- every claim that needs a running Hyprland session to confirm.
 ./test/qml-structure.sh    # structural checks over the QML files
 ./test/runners-shape.sh    # runnerOut/runnerErr, run through a real bash
 ./test/write-argv.sh       # the write's argv, against a real /proc/<pid>/cmdline
+python3 -B test/test-install-recovery.py  # isolated rollback/concurrency faults
 ./test/mutations.sh        # every test above, checked against its own mutation
 ```
 

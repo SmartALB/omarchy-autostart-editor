@@ -651,6 +651,58 @@ test_hypr_read_delivers_the_bytes_unchanged() {
     teardown_sandbox
 }
 
+test_hypr_read_refuses_lossy_utf8() {
+    setup_sandbox
+    mkdir -p "$(hypr_dir)"
+    local bytes out before
+    # Invalid bytes in an UNTOUCHED command must prevent an editable snapshot,
+    # not merely make that command appear with replacement characters.
+    for bytes in '\377' '\200' '\300\257' '\342\202' '\355\240\200' '\364\220\200\200'; do
+        printf 'o.launch_on_start("keep-' > "$(hypr_dir)/autostart.lua"
+        printf '%b' "$bytes" >> "$(hypr_dir)/autostart.lua"
+        printf '")\no.launch_on_start("edit-me")\n' >> "$(hypr_dir)/autostart.lua"
+        before="$(sha256sum "$(hypr_dir)/autostart.lua")"
+        out="$("$HYPR_BIN" read)"
+        assert_eq "hypr: invalid UTF-8 $bytes refuses the snapshot" \
+                  "$(jq -r '.ok' <<<"$out")" "false"
+        assert_eq "hypr: invalid UTF-8 $bytes reports unreadable" \
+                  "$(jq -r '.error' <<<"$out")" "unreadable"
+        assert_contains "hypr: invalid UTF-8 $bytes explains recovery" "$out" "UTF-8"
+        assert_eq "hypr: invalid UTF-8 $bytes exposes no files" \
+                  "$(jq -r 'has("files")' <<<"$out")" "false"
+        assert_eq "hypr: invalid UTF-8 $bytes leaves source untouched" \
+                  "$(sha256sum "$(hypr_dir)/autostart.lua")" "$before"
+        assert_eq "hypr: invalid UTF-8 $bytes cleans scratch files" \
+                  "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 | wc -l)" "0"
+    done
+    teardown_sandbox
+}
+
+test_hypr_read_preserves_valid_unicode() {
+    setup_sandbox
+    mkdir -p "$(hypr_dir)"
+    # A literal replacement character is valid, unlike a decoder-inserted one.
+    # Include astral characters, combining marks, NUL and trailing newlines.
+    printf 'o.launch_on_start("café-€-😀-é-�")\n-- nul:\0\n\n' \
+        > "$(hypr_dir)/autostart.lua"
+    local out; out="$("$HYPR_BIN" read)"
+    assert_eq "hypr: valid Unicode is accepted" "$(jq -r '.ok' <<<"$out")" "true"
+    jq -j '.files[0].content' <<<"$out" > "$SANDBOX/delivered"
+    assert_status "hypr: valid Unicode survives byte for byte" 0 \
+                  cmp -s "$(hypr_dir)/autostart.lua" "$SANDBOX/delivered"
+    assert_eq "hypr: valid Unicode fingerprint matches delivered bytes" \
+              "$(jq -r '.files[0].sha256' <<<"$out")" \
+              "$(sha256sum "$SANDBOX/delivered" | awk '{print $1}')"
+    # A valid source whose bounded snapshot ends inside a character is also
+    # refused rather than exposing lossy text as a writable snapshot.
+    head -c 65535 /dev/zero | tr '\0' '#' > "$(hypr_dir)/autostart.lua"
+    printf '€' >> "$(hypr_dir)/autostart.lua"
+    out="$("$HYPR_BIN" read)"
+    assert_eq "hypr: UTF-8 split at read cap fails closed" \
+              "$(jq -r '.ok' <<<"$out")" "false"
+    teardown_sandbox
+}
+
 test_hypr_read_reports_a_present_file_as_present() {
     setup_sandbox
     mkdir -p "$(hypr_dir)"
@@ -785,6 +837,8 @@ test_hypr_read_resolves_its_directory_from_the_sandbox() {
 
 test_hypr_read_answers_even_when_the_file_does_not_exist
 test_hypr_read_delivers_the_bytes_unchanged
+test_hypr_read_refuses_lossy_utf8
+test_hypr_read_preserves_valid_unicode
 test_hypr_read_reports_a_present_file_as_present
 test_hypr_read_treats_a_non_file_as_absent
 test_hypr_read_treats_an_unreadable_file_as_absent
@@ -2394,9 +2448,9 @@ test_neither_script_deletes_a_path_it_has_not_placed() {
     "$root/uninstall" >/dev/null 2>&1
     assert_eq "paths: uninstall removed our plugin" \
               "$([[ -e "$plugins/smartalb.autostart" ]] && echo still-there || echo gone)" "gone"
-    assert_eq "paths: and its own leftover scratch directory" \
+    assert_eq "paths: uninstall preserves potential installer recovery data" \
               "$([[ -e "$plugins/.smartalb.autostart.new.leftovr" ]] && echo still-there || echo gone)" \
-              "gone"
+              "still-there"
     assert_eq "paths: and touched NOTHING belonging to another plugin" \
               "$([[ -f "$plugins/other.plugin/keep-me" ]] && echo kept || echo DELETED)" "kept"
 

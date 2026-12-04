@@ -17,6 +17,14 @@ ID="smartalb.autostart"
 PLUGINS="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
 TARGET="$PLUGINS/$ID"
 
+# Serialize with the developer installer, including its rollback/cleanup.
+# Never unlink this file: waiters must continue to lock the same inode.
+mkdir -p "$PLUGINS"
+PLUGINS="$(realpath -m -- "$PLUGINS")"
+TARGET="$PLUGINS/$ID"
+exec {LOCK_FD}>>"$PLUGINS/.smartalb-autostart-install.lock"
+flock -x "$LOCK_FD"
+
 # THE PATH IS CHECKED BEFORE IT IS DELETED, not trusted because of how it was
 # built. `rm -rf` against an assembled path is the shape that once became
 # `rm -rf /` in this project's own test sandbox: a glob does not resolve "..",
@@ -28,7 +36,10 @@ TARGET="$PLUGINS/$ID"
 # $ID empty the target would be the plugins directory itself and this would
 # remove EVERY installed plugin; the basename comparison refuses that, rather
 # than relying on $ID being a literal three lines above.
-if [[ -d "$TARGET" ]]; then
+if [[ -L "$TARGET" ]]; then
+    echo "error: refusing to remove symlink $TARGET" >&2
+    exit 1
+elif [[ -d "$TARGET" ]]; then
     target_real="$(realpath -m -- "$TARGET")"
     plugins_real="$(realpath -m -- "$PLUGINS")"
     if [[ -z "$ID" || "${target_real##*/}" != "$ID" || "${target_real%/*}" != "$plugins_real" ]]; then
@@ -46,21 +57,9 @@ else
     echo "Nothing installed at $TARGET"
 fi
 
-# A scratch directory of `install`'s own making, left behind only if an
-# install was interrupted at exactly the wrong moment. Removed under the same
-# two conditions install itself applies -- directly inside the resolved
-# plugins directory, and named with install's own ".$ID." prefix -- so this
-# loop can never reach anything else, including another plugin.
-if [[ -d "$PLUGINS" ]]; then
-    plugins_real="$(realpath -m -- "$PLUGINS")"
-    for scratch in "$plugins_real/.$ID."*; do
-        [[ -d "$scratch" ]] || continue
-        [[ "${scratch%/*}" == "$plugins_real" ]] || continue
-        [[ "${scratch##*/}" == ".$ID."* ]] || continue
-        rm -rf -- "$scratch"
-        echo "Removed a leftover scratch directory: $scratch"
-    done
-fi
+# Do not glob-delete installer scratch directories. They may hold the only
+# surviving previous installation after a failed restore; their names do not
+# prove they are disposable. Recovery is an explicit manual operation.
 
 cat <<NOTE
 
