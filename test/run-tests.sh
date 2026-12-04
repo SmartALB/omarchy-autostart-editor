@@ -975,10 +975,10 @@ test_write_publishes_a_good_candidate() {
     # now named through a variable from its own tool block, so the literal
     # "mktemp" it used to say is "$MKTEMP".
     all_stages="$(write_code | grep -cF '"$MKTEMP"' || true)"
-    stages_beside="$(write_code | grep -cF '"$MKTEMP" "$HYPR_DIR/' || true)"
+    stages_beside="$(write_code | grep -cE '"\$MKTEMP" (-d )?"\$(HYPR_DIR|STAGEDIR)/' || true)"
     assert_eq "write: the script stages something at all" \
               "$([[ "$all_stages" -gt 0 ]] && echo yes || echo 'NO "$MKTEMP" at all -- the pattern no longer matches')" "yes"
-    assert_eq "write: EVERY staged file is staged in the destination's own directory" \
+    assert_eq "write: EVERY stage is on the destination filesystem, including its private subdirectory" \
               "$stages_beside" "$all_stages"
     teardown_sandbox
 }
@@ -1796,7 +1796,7 @@ write_while_blocked() {
     for (( i = 0; i < 500; i++ )); do
         # Wait for the candidate, not the earlier owner-only source snapshot.
         # The substitution tests need to run AFTER source capture validation.
-        staged="$(ls -A "$(hypr_dir)" | grep '^\.autostart\.lua\.[[:alnum:]]\{6\}$' | head -1 || true)"
+        staged="$(find "$(hypr_dir)" -maxdepth 2 -type f -name 'candidate.*' -print -quit)"
         [[ -n "$staged" ]] && break
         sleep 0.01
     done

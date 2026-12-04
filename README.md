@@ -214,9 +214,21 @@ A concurrent restriction plus private edit during capture is refused without
 publishing those bytes; a later edit cannot enter the already captured backup.
 The private snapshot is removed on exit.
 
-Each empty publishable scratch file has inherited ACL entries removed, its
-original group and access permissions applied, and those values verified
-before any configuration bytes reach it. If the original group cannot be
+The pending replacement is created inside a verified owner-only `0700`
+directory on the destination filesystem. Its access ACL is exactly owner
+read/write (`0600`, no named entries) while stdin is read and syntax checked.
+The directory has no default ACL, and remains private throughout preparation.
+Only after content validation and a fresh original-access check does the
+populated candidate receive the original group and ACL; another original-access
+check follows. Even during this final preparation or a subsequent refusal,
+pending bytes remain behind the untraversable directory. Atomic exchange then
+moves the prepared inode into the public target name. This protects the
+pre-publication candidate, not the separately documented final exchange window.
+Cleanup removes only an empty staging directory, never recursively deletes a
+potentially displaced original after an interrupted exchange.
+
+The empty backup scratch file still receives verified original group/access
+permissions before the sealed snapshot is copied. If the original group cannot be
 assigned (for example, you no longer belong to it), ACL tools fail, or the
 verified permissions differ, the write is refused rather than widening access.
 The backup's original modification time is preserved too.

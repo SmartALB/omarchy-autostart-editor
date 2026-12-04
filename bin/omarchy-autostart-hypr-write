@@ -89,6 +89,7 @@ readonly LN=/usr/bin/ln
 readonly MKTEMP=/usr/bin/mktemp
 readonly MV=/usr/bin/mv
 readonly RM=/usr/bin/rm
+readonly RMDIR=/usr/bin/rmdir
 readonly SED=/usr/bin/sed
 readonly SETFACL=/usr/bin/setfacl
 readonly SHA256SUM=/usr/bin/sha256sum
@@ -241,6 +242,7 @@ publish_delay() {
 # be a dotfile beside the user's own Hyprland configuration. Learned in task
 # 4, copied deliberately.
 STAGEFILE=""   # the candidate, staged beside the destination
+STAGEDIR=""    # owner-only boundary for every pending candidate pathname
 BACKUPTMP=""   # the backup, staged beside the destination before it is named
 SNAPSHOTFILE="" # validated original bytes; owner-only and never published
 PUBLISH_IN_FLIGHT=false
@@ -266,6 +268,9 @@ cleanup() {
     fi
     [[ -n "${BACKUPTMP:-}" ]] && "$RM" -f -- "$BACKUPTMP"
     [[ -n "${SNAPSHOTFILE:-}" ]] && "$RM" -f -- "$SNAPSHOTFILE"
+    # Never recursively remove this directory: it may contain a displaced
+    # original after an interrupted exchange or failed recovery publication.
+    [[ -n "${STAGEDIR:-}" ]] && "$RMDIR" -- "$STAGEDIR" 2>/dev/null || true
     return 0
 }
 trap cleanup EXIT
@@ -437,9 +442,10 @@ access_metadata() {
     printf '%s\n%s\n' "$fields" "$acl"
 }
 
-# Apply permissions only while the mktemp file is still EMPTY. chmod alone
-# would open up inherited named ACL entries, and a failed best-effort chgrp
-# after copying bytes could expose them before a later verification noticed.
+# Apply and verify original access on an EMPTY backup scratch file, or on a
+# populated candidate confined inside the verified owner-only staging directory.
+# Never use this on unconfined pending bytes. chmod alone could unmask inherited
+# named entries, and group/ACL operations may fail part way through preparation.
 prepare_access() {
     local destination="$1" actual
     "$SETFACL" --remove-all -- "$destination" \
@@ -521,8 +527,8 @@ remove_our_backup() {
 #
 # THE EXPECTED CASE is that the replaced object is the file this write
 # validated -- same inode, same mtime AND same fingerprint. Its bytes are in
-# the backup taken from the sealed snapshot, so the displaced copy is redundant and
-# is removed.
+# the backup taken from the sealed snapshot, but the displaced inode is still
+# retained because an external editor may write through an already-open FD.
 #
 # THE OTHER CASE is the one the reviewer's second finding is about: something
 # replaced or rewrote the file after the last check and before the exchange.
@@ -927,14 +933,35 @@ cmd_write() {
         && "$CHMOD" 400 -- "$SNAPSHOTFILE" \
         || err "write-failed" "could not seal the private snapshot of $TARGET"
 
-    # Stage beside the destination so the publish is an atomic rename, and
-    # give the staged file the ORIGINAL's complete access permissions before
-    # any content reaches it. The owning group and ACL are not implied by mode.
-    STAGEFILE="$("$MKTEMP" "$HYPR_DIR/.autostart.lua.XXXXXX")" \
+    # Keep pending bytes private throughout their lifetime. The containing
+    # directory remains 0700 even when final file permissions are prepared,
+    # so a concurrent restriction/refusal cannot expose a named candidate.
+    STAGEDIR="$("$MKTEMP" -d "$HYPR_DIR/.autostart.lua.stage.XXXXXX")" \
+        || err "write-failed" "could not create a private staging directory"
+    "$SETFACL" --set=u::rwx,g::---,o::--- -- "$STAGEDIR" \
+        && "$SETFACL" --remove-default -- "$STAGEDIR" \
+        && "$CHMOD" =700 -- "$STAGEDIR" \
+        || err "write-failed" "could not secure the private staging directory"
+    local stage_dir_acl
+    stage_dir_acl="$("$GETFACL" --access --omit-header --numeric --no-effective -- "$STAGEDIR" 2>/dev/null)" \
+        || err "write-failed" "could not inspect staging directory access"
+    [[ ! -L "$STAGEDIR" && "$("$STAT" -c '%u:%a' -- "$STAGEDIR")" == "$EUID:700" \
+       && "$stage_dir_acl" == $'user::rwx\ngroup::---\nother::---' ]] \
+        || err "write-failed" "staging directory is not owner-only"
+    STAGEFILE="$("$MKTEMP" "$STAGEDIR/candidate.XXXXXX")" \
         || err "write-failed" "could not stage a replacement in $HYPR_DIR"
-    [[ -n "$STAGEFILE" && -f "$STAGEFILE" ]] \
+    [[ -n "$STAGEFILE" && -f "$STAGEFILE" && ! -L "$STAGEFILE" \
+       && "${STAGEFILE%/*}" == "$STAGEDIR" ]] \
         || err "write-failed" "could not stage a replacement in $HYPR_DIR"
-    prepare_access "$STAGEFILE"
+    "$SETFACL" --set=u::rw-,g::---,o::--- -- "$STAGEFILE" \
+        || err "write-failed" "could not secure the pending candidate"
+    local candidate_private_access
+    candidate_private_access="$(access_metadata "$STAGEFILE")" \
+        || err "write-failed" "could not inspect pending candidate access"
+    [[ "$("$STAT" -c '%u:%a' -- "$STAGEFILE")" == "$EUID:600" \
+       && "$("$GETFACL" --access --omit-header --numeric --no-effective -- "$STAGEFILE")" \
+          == $'user::rw-\ngroup::---\nother::---' ]] \
+        || err "write-failed" "pending candidate is not owner-only"
 
     # Read the inherited stdin descriptor, not a reopened /dev/stdin path:
     # on a FIFO, reopening after the sender closed can wait for a new writer.
@@ -995,6 +1022,8 @@ cmd_write() {
     # Prepare and verify access on the empty O_EXCL mktemp file first, then
     # copy content/timestamps without changing its group or ACL. Never depend
     # on cp -p's best-effort ownership preservation after bytes were copied.
+    [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
+        || err "stale" "$TARGET access permissions changed during candidate input; nothing was written"
     local backup_base backup_path
     backup_base="$(backup_name_for_now)" \
         || err "write-failed" "could not find a free backup name in $HYPR_DIR; nothing was written"
@@ -1051,11 +1080,16 @@ cmd_write() {
 
     # The seam, and nothing but a delay. See PUBLISH_DELAY.
     publish_delay
-    # Fail closed if permissions changed on the held original descriptor, or
-    # if candidate access changed after it was prepared. Inherited ACLs must
-    # never be silently unmasked by publishing only the original mode bits.
+    # Establish current access only AFTER all pending content has been read,
+    # syntax checked and privately staged. Final preparation stays behind the
+    # verified 0700 directory even if the original changes during preparation.
     [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
         || err "stale" "$TARGET access permissions changed while it was being written; nothing was written"
+    [[ "$(access_metadata "$STAGEFILE")" == "$candidate_private_access" ]] \
+        || err "write-failed" "pending candidate access changed before final preparation"
+    prepare_access "$STAGEFILE"
+    [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
+        || err "stale" "$TARGET access permissions changed during final preparation; nothing was written"
     [[ "$(access_metadata "$STAGEFILE")" == "$target_access" ]] \
         || err "write-failed" "replacement access permissions changed before publication; nothing was written"
 

@@ -685,7 +685,7 @@ probe "writer: a candidate past the cap is refused" "$SHELL_SUITE" bin/omarchy-a
   's|^        err "too-large" "the candidate exceeds $MAX_BYTES bytes"$|        true|'
 
 probe "writer: the replacement is staged beside the destination" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|"$MKTEMP" "$HYPR_DIR/.autostart.lua.XXXXXX"|"$MKTEMP"|'
+  's|"$MKTEMP" -d "$HYPR_DIR/.autostart.lua.stage.XXXXXX"|"$MKTEMP" -d|'
 
 # The reference moved to the held descriptor with the fix for the check-then-use
 # finding, so the pattern follows it: the staged file must get the mode of the
@@ -1156,7 +1156,7 @@ probe "installer: source helper symlinks never reach chmod" "$INSTALL_SUITE" ins
   's|cp -r "$SOURCE/$item" "$STAGE/"|cp -rL "$SOURCE/$item" "$STAGE/"|
    s@ || -L "$SOURCE/bin/$item"@@
    /if \[\[ -n "$(find "$SOURCE\/bin"/,+3d'
-probe "access: the original group is assigned before candidate bytes" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+probe "access: the original group is preserved at final preparation" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|"$CHGRP" --reference="$TARGET_FD_PATH" -- "$destination"|true|'
 probe "access: inherited named ACLs are removed" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|"$SETFACL" --remove-all -- "$destination"|true|'
@@ -1164,6 +1164,15 @@ probe "access: original ACL is copied" "$ACCESS_SUITE" bin/omarchy-autostart-hyp
   's|"$CP" --attributes-only --preserve=mode -- "$TARGET_FD_PATH" "$destination"|true|'
 probe "access: pre-content metadata verification is not best effort" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|\[\[ "$actual" == "$target_access" \]\]|[[ -n "$actual" ]]|'
+probe "access: pending input never inherits original broad ACL" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  '/^    local candidate_private_access$/a\    prepare_access "$STAGEFILE"'
+probe "access: final preparation cannot ignore concurrent restriction" \
+  "$ACCESS_SUITE AccessTests.test_final_acl_preparation_is_confined_and_restriction_refuses" bin/omarchy-autostart-hypr-write \
+  '/^    prepare_access "$STAGEFILE"$/,+2s|\[\[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" \]\]|true|'
+probe "access: staging directory cleanup must not leak pending objects" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$RMDIR" -- "$STAGEDIR"|true|'
+probe "access: private directory must not inherit readable grants" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$CHMOD" =700 -- "$STAGEDIR"|"$CHMOD" =755 -- "$STAGEDIR"|'
 probe "activation: repeat presses cannot rearm the next entry" "$ACTIVATION_SUITE" ActivationKeyGuard.qml \
   's|event.isAutoRepeat \|\| guard.armedKey !== -1|guard.armedKey !== -1|'
 probe "activation: changing the target cancels a held key" "$ACTIVATION_SUITE" ActivationKeyGuard.qml \

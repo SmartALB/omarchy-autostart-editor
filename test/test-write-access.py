@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import select
 from pathlib import Path
 import shutil
 import stat
@@ -27,6 +28,14 @@ def restrict_original():
     original = pathlib.Path(os.environ["TEST_ORIGINAL"])
     original.chmod(0o600)
     original.write_bytes(b'o.launch_on_start("concurrent-restricted-secret")\n')
+def candidate_audit(path, phase):
+    p = pathlib.Path(path)
+    acl = subprocess.check_output(["/usr/bin/getfacl", "-acEnp", str(p)], text=True)
+    parent_acl = subprocess.check_output(["/usr/bin/getfacl", "-acEnp", str(p.parent)], text=True)
+    with open(os.environ["TEST_AUDIT"], "a") as out:
+        out.write(json.dumps({"tool":"candidate-audit", "phase":phase, "path":str(p),
+            "mode":p.stat().st_mode & 0o7777, "parent_mode":p.parent.stat().st_mode & 0o7777,
+            "acl":acl, "parent_acl":parent_acl, "bytes":p.read_text()}) + "\n")
 if tool == "sha256sum" and mode == "restrict-before-hash" and str(dest).startswith("/proc/"):
     restrict_original()
 if tool == "head":
@@ -39,6 +48,19 @@ if tool == "head":
     if mode == "snapshot-copy-corrupt" and str(dest).startswith("/proc/"):
         sys.stdout.buffer.write(b'o.launch_on_start("concurrent-restricted-secret")\n')
         sys.exit(0)
+    if str(dest) == "-":
+        path = os.readlink("/proc/self/fd/1")
+        candidate_audit(path, "before-input")
+        if mode == "restrict-at-input":
+            pathlib.Path(os.environ["TEST_ORIGINAL"]).chmod(0o600)
+        code = subprocess.call(["/usr/bin/head", *args])
+        candidate_audit(path, "after-input")
+        if mode == "pause-after-input":
+            with open(os.environ["TEST_READY"], "w") as ready:
+                ready.write(path + "\n")
+            with open(os.environ["TEST_RELEASE"]) as release:
+                release.read(1)
+        sys.exit(code)
 if tool in ("cp", "chgrp", "setfacl"):
     record = {"tool": tool, "args": args, "size": dest.stat().st_size if dest.exists() else -1}
     with open(os.environ["TEST_AUDIT"], "a") as out:
@@ -50,6 +72,16 @@ if tool == "chgrp":
 if tool == "setfacl" and mode == "acl-clear-fail":
     sys.exit(1)
 if tool == "cp" and "--attributes-only" in args:
+    if mode == "backup-acl-skip" and ".bak." in dest.name:
+        sys.exit(0)
+    if dest.name.startswith("candidate."):
+        candidate_audit(dest, "before-final-acl")
+        if mode == "candidate-acl-fail": sys.exit(1)
+        code = subprocess.call(["/usr/bin/cp", *args], close_fds=False)
+        candidate_audit(dest, "after-final-acl")
+        if mode == "restrict-during-candidate-acl":
+            pathlib.Path(os.environ["TEST_ORIGINAL"]).chmod(0o600)
+        sys.exit(code)
     if mode == "acl-fail": sys.exit(1)
     if mode == "acl-skip": sys.exit(0)
 if tool == "cp" and "--preserve=timestamps" in args and ".bak." in dest.name:
@@ -189,32 +221,40 @@ class AccessTests(unittest.TestCase):
         self.inherited_acl()
         self.assert_success(self.metadata(self.target))
 
-    def test_access_setup_only_runs_on_empty_files(self):
+    def test_backup_setup_is_empty_and_candidate_setup_is_confined(self):
         self.inherited_acl()
         self.acl(self.target, "-m", "u:65534:---,m::r--")
         self.assert_success(self.metadata(self.target))
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
-        preparations = [r for r in records if r["tool"] in ("chgrp", "setfacl")
-                        or "--attributes-only" in r["args"]]
-        preparations = [r for r in preparations if ".snapshot." not in r["args"][-1]]
-        self.assertEqual(len(preparations), 6, records)
+        preparations = [r for r in records if r["tool"] in ("chgrp", "setfacl", "cp")
+                        and ".bak." in r["args"][-1] and "--preserve=timestamps" not in r["args"]]
+        self.assertEqual(len(preparations), 3, records)
         self.assertTrue(all(r["size"] == 0 for r in preparations), records)
+        self.assert_candidate_audits(records)
 
     def test_group_failure_refuses_before_copying_bytes(self):
         self.assert_refused("chgrp-fail")
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
-        preparations = [r for r in records if ".snapshot." not in r["args"][-1]
-                        and r["tool"] != "head"]
+        preparations = [r for r in records if r["tool"] in ("chgrp", "setfacl", "cp")
+                        and ".bak." in r["args"][-1]]
         self.assertEqual(len(preparations), 2)
         self.assertTrue(all(r["size"] == 0 for r in preparations))
 
     def test_silent_group_skip_is_detected(self):
         self.custom_group()
-        self.assert_refused("chgrp-skip", before_content=True)
+        self.assert_refused("chgrp-skip")
 
     def test_acl_copy_failure_refuses(self):
         self.inherited_acl()
         self.assert_refused("acl-fail")
+
+    def test_backup_acl_verification_is_independent_of_candidate_verification(self):
+        self.acl(self.target, "-m", "u:65534:---,g:65534:r--,m::r--")
+        self.assert_refused("backup-acl-skip")
+        records = [json.loads(line) for line in self.audit.read_text().splitlines()]
+        self.assertFalse(any(r["tool"] == "cp" and "--preserve=timestamps" in r["args"]
+                             for r in records),
+                         "backup bytes reached a scratch file before its ACL was verified")
 
     def test_inherited_acl_clear_failure_refuses_before_copying_bytes(self):
         self.inherited_acl()
@@ -225,7 +265,7 @@ class AccessTests(unittest.TestCase):
 
     def test_silent_acl_skip_is_detected(self):
         self.inherited_acl()
-        self.assert_refused("acl-skip", before_content=True)
+        self.assert_refused("acl-skip")
 
     def test_acl_inspection_failure_refuses(self):
         self.assert_refused("acl-inspection-fail")
@@ -278,6 +318,94 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), OLD)
         self.assertEqual(list(self.hypr.glob("*.bak")), [])
         self.assert_no_restricted_bytes_exposed()
+
+    def assert_candidate_audits(self, records):
+        events = [r for r in records if r["tool"] == "candidate-audit"]
+        self.assertTrue(events, records)
+        for event in events:
+            # Exact ACL, not merely a mode mask hiding inherited named grants.
+            if event["phase"] in ("before-input", "after-input", "before-final-acl"):
+                self.assertEqual(event["mode"], 0o600, event)
+                self.assertEqual(event["acl"].strip(), "user::rw-\ngroup::---\nother::---", event)
+            self.assertEqual(event["parent_mode"], 0o700, event)
+            self.assertEqual(event["parent_acl"].strip(), "user::rwx\ngroup::---\nother::---", event)
+        return events
+
+    def test_candidate_remains_private_when_original_restricted_at_input(self):
+        self.inherited_acl()
+        self.acl(self.target, "-m", "u:65534:r--,m::r--")
+        result = self.write("restrict-at-input")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        events = self.assert_candidate_audits(
+            [json.loads(line) for line in self.audit.read_text().splitlines()])
+        self.assertEqual(events[-1]["bytes"].encode(), NEW)
+        self.assertFalse(any(r["phase"] == "after-final-acl" for r in events))
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
+
+    def test_paused_populated_candidate_is_private_before_concurrent_restriction(self):
+        self.inherited_acl()
+        self.acl(self.target, "-m", "u:65534:r--,m::r--")
+        ready, release = self.base / "ready", self.base / "release"
+        for path in (ready, release):
+            os.mkfifo(path, 0o600)
+        ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+        release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+        process = subprocess.Popen(
+            [str(self.writer), "write", "--expect-mtime", str(int(self.target.stat().st_mtime)),
+             "--expect-sha256", hashlib.sha256(OLD).hexdigest()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.env, "TEST_FAULT": "pause-after-input",
+                 "TEST_READY": str(ready), "TEST_RELEASE": str(release)})
+        try:
+            process.stdin.write(NEW)
+            process.stdin.close()
+            process.stdin = None
+            self.assertTrue(select.select([ready_fd], [], [], 10)[0], "candidate never reached pause")
+            candidate = Path(os.read(ready_fd, 4096).decode().strip())
+            self.assertEqual(candidate.read_bytes(), NEW)
+            self.assertEqual(candidate.stat().st_mode & 0o7777, 0o600)
+            self.assertEqual(candidate.parent.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(self.metadata(candidate)[3].strip(), "user::rw-\ngroup::---\nother::---")
+            self.target.chmod(0o600)
+            os.write(release_fd, b"x")
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+            result = json.loads(stdout)
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["error"], "stale")
+            self.assertEqual(self.target.read_bytes(), OLD)
+            self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
+        finally:
+            os.write(release_fd, b"x")
+            os.close(ready_fd)
+            os.close(release_fd)
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_final_acl_preparation_is_confined_and_restriction_refuses(self):
+        self.inherited_acl()
+        self.acl(self.target, "-m", "u:65534:r--,m::r--")
+        result = self.write("restrict-during-candidate-acl")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        events = self.assert_candidate_audits(
+            [json.loads(line) for line in self.audit.read_text().splitlines()])
+        final = next(r for r in events if r["phase"] == "after-final-acl")
+        self.assertNotEqual(final["mode"] & 0o077, 0)
+        self.assertEqual(final["bytes"].encode(), NEW)
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
+
+    def test_candidate_acl_failure_removes_populated_private_directory(self):
+        result = self.write("candidate-acl-fail")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
+        self.assert_candidate_audits(
+            [json.loads(line) for line in self.audit.read_text().splitlines()])
 
 
 if __name__ == "__main__":

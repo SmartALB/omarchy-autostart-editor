@@ -116,7 +116,7 @@ class RecoveryTests(access.AccessTests):
             input=access.NEW, env=self.env, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, -signal.SIGTERM)
         self.assertEqual(self.target.read_bytes(), access.NEW)
-        survivors = [p for p in self.hypr.iterdir() if p.is_file() and p.read_bytes() == INTERVENING]
+        survivors = [p for p in self.hypr.rglob("*") if p.is_file() and p.read_bytes() == INTERVENING]
         self.assertEqual(len(survivors), 1)
         self.assertIn(str(survivors[0]).encode(), result.stderr)
 
