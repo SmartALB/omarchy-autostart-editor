@@ -771,6 +771,22 @@ function hyprSectionIsWritable(section) {
     return true;
 }
 
+// A draft is bound to the read that opened it, not to a reusable line number.
+// The generation also rejects an identical-content refresh; the raw line
+// prevents a stale delegate from opening a draft on a different entry.
+function autostartDraftMatches(section, draft, generation) {
+    if (!draft || !hyprSectionIsWritable(section)) return false;
+    if (draft.generation !== generation || draft.sha256 !== section.sha256) return false;
+    if (typeof draft.raw !== "string") return false;
+    var entries = section.entries || [];
+    for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (entry && entry.editable === true && entry.line === draft.line
+            && entry.raw === draft.raw) return true;
+    }
+    return false;
+}
+
 // The bar widget's ONE number: how many entries autostart.lua has. The
 // second number was hyprPlacementCount, everything the other two files
 // carried, and it is gone with them -- a tooltip saying "0 placements" would

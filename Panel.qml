@@ -164,8 +164,13 @@ Panel {
     // surgery rests on.
     property var hyprSections: []
     property string hyprError: ""
+    property int hyprReadGeneration: 0
 
     function readHypr() {
+        // Every caller, including keyboard refresh and post-write reads,
+        // invalidates drafts BEFORE a new snapshot can replace their rows.
+        root.autostartCloseEditor()
+        root.hyprReadGeneration += 1
         root.hyprError = ""
         // A requested reload invalidates the old snapshot immediately. If the
         // helper cannot start or answer, stale rows must not remain writable.
@@ -243,6 +248,7 @@ Panel {
     property int autostartEditLine: -1
     property string autostartEditCommand: ""
     property string autostartEditDelay: "0"
+    property var autostartEditSnapshot: null
 
     // "Add from a running program": the window list, and which window's
     // suggestions are unfolded. BY ROW rather than by class, and here that is
@@ -412,6 +418,14 @@ Panel {
     }
 
     function autostartChange() {
+        if (!Model.autostartDraftMatches(root.autostartSection,
+                                         root.autostartEditSnapshot,
+                                         root.hyprReadGeneration)
+            || root.autostartEditLine !== root.autostartEditSnapshot.line) {
+            root.autostartCloseEditor()
+            root.autostartError = "This edit no longer belongs to the current file snapshot. Reopen the entry before saving."
+            return
+        }
         root.autostartWrite(root.autostartOperation("change", root.autostartEditLine,
                                                     root.autostartEditCommand, root.autostartEditDelay))
     }
@@ -436,6 +450,7 @@ Panel {
     // Every route that closes the editor goes through this, which is why there
     // is no bare `autostartEditLine = -1` anywhere else in this file.
     function autostartCloseEditor() {
+        root.autostartEditSnapshot = null
         if (keyCatcher) keyCatcher.forceActiveFocus()
         root.autostartEditLine = -1
         root.autostartEditCommand = ""
@@ -449,6 +464,16 @@ Panel {
             root.autostartCloseEditor()
             return
         }
+        var snapshot = { generation: root.hyprReadGeneration,
+                         sha256: root.autostartSection ? root.autostartSection.sha256 : "",
+                         line: entry.line, raw: entry.raw }
+        if (!Model.autostartDraftMatches(root.autostartSection, snapshot,
+                                         root.hyprReadGeneration)) {
+            root.autostartCloseEditor()
+            root.autostartError = "This entry is no longer in the current file snapshot. Refresh and reopen it before editing."
+            return
+        }
+        root.autostartEditSnapshot = snapshot
         root.autostartEditLine = entry.line
         root.autostartEditCommand = String(entry.command || "")
         root.autostartEditDelay = String(entry.delay || 0)
@@ -528,12 +553,7 @@ Panel {
     // --- load -------------------------------------------------------------
     function reload() {
         root.errorText = ""
-        // The editor is keyed by LINE NUMBER, and a re-read can put a different
-        // editable entry on that line. autostartApply re-parses and would refuse
-        // a line that no longer holds an editable entry, but it cannot refuse a
-        // line that now holds someone else's -- so the editor closes here rather
-        // than being carried across a read.
-        root.autostartCloseEditor()
+        // readHypr owns draft invalidation for ALL routes to a fresh snapshot.
         root.readHypr()
     }
 

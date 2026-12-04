@@ -123,6 +123,12 @@ the list, losing keyboard focus or starting a write cancels a pending activation
 A refreshed list resets the row action to Change instead of keeping Remove
 selected on the next entry.
 
+Every configuration reread also closes the inline editor and discards its
+command/delay draft before the reader starts, even if the read later fails.
+Save additionally requires the draft's original read generation, file
+fingerprint and raw entry at the same line. A refreshed snapshot cannot
+silently retarget an old draft to a different startup command.
+
 The reader refuses a snapshot that cannot round-trip through its JSON string
 without changing a byte (invalid UTF-8, including a character split by the
 64 KiB read cap). It reports an unreadable-file error and changes nothing.
@@ -402,6 +408,7 @@ settle -- every claim that needs a running Hyprland session to confirm.
 ./test/write-argv.sh       # the write's argv, against a real /proc/<pid>/cmdline
 python3 -B test/test-install-recovery.py  # isolated rollback/concurrency faults
 python3 -B test/run-activation-tests.py   # Qt Quick keys + shipped Omarchy dispatcher
+python3 -B test/run-draft-tests.py        # actual panel draft/read/save functions, I/O stubbed
 ./test/mutations.sh        # every test above, checked against its own mutation
 ```
 

@@ -713,6 +713,53 @@ QtObject {
             check("hypr writable: nothing at all is not",
                   Model.hyprSectionIsWritable(undefined), false);
 
+            // --- drafts are tied to the originating snapshot and entry --------
+            var draftRaw = 'o.launch_on_start("first")';
+            var draftEntry = { line: 1, raw: draftRaw, editable: true };
+            var draftSection = { name: "autostart.lua", present: true,
+                                 truncated: false, sha256: snapshotHash,
+                                 entries: [draftEntry] };
+            var draft = { generation: 7, sha256: snapshotHash, line: 1, raw: draftRaw };
+            check("draft: current snapshot and original entry match",
+                  Model.autostartDraftMatches(draftSection, draft, 7), true);
+            check("draft: absent draft is refused",
+                  Model.autostartDraftMatches(draftSection, null, 7), false);
+            check("draft: absent section is refused",
+                  Model.autostartDraftMatches(null, draft, 7), false);
+            check("draft: a reread with identical bytes still invalidates it",
+                  Model.autostartDraftMatches(draftSection, draft, 8), false);
+            draftSection.sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            check("draft: another snapshot fingerprint is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftSection.sha256 = snapshotHash;
+            draftEntry.raw = 'o.launch_on_start("different")';
+            check("draft: another command at the same line is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftEntry.raw = draftRaw;
+            draftEntry.line = 2;
+            check("draft: the original entry shifted to another line is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftEntry.line = 1;
+            draftEntry.editable = false;
+            check("draft: an uneditable replacement is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftEntry.editable = true;
+            draftSection.truncated = true;
+            check("draft: a truncated snapshot is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftSection.truncated = false;
+            draftSection.present = false;
+            check("draft: a missing file is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftSection.present = true;
+            draftSection.entries = [];
+            check("draft: a removed entry is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+            draftSection.entries = [draftEntry];
+            delete draft.raw;
+            check("draft: a draft without original bytes is refused",
+                  Model.autostartDraftMatches(draftSection, draft, 7), false);
+
             // --- the counting the panel used to do itself ---------------------
             //
             // Finding 1 of the task 18 review: the bar widget's numbers were
