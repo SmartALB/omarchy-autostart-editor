@@ -148,7 +148,7 @@ else
     # rather than plugin content. Neither belongs in the plugins directory.
     # Now that the directory is REPLACED rather than merged, this list is the
     # whole of what gets installed -- which is what makes it worth reading.
-    for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml \
+    for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
                 Runners.qml Model.js; do
         if [[ ! -f "$SOURCE/$item" ]]; then
             echo "install: required plugin file is missing or not a file: $item" >&2
@@ -167,7 +167,7 @@ else
         fi
     done
     for item in manifest.json README.md LICENSE CHECKLIST.md preview.png screenshots \
-                BarWidget.qml Panel.qml ApplicationPicker.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
         [[ -e "$SOURCE/$item" ]] || continue
         cp -r "$SOURCE/$item" "$STAGE/"
     done

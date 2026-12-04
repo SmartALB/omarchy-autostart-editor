@@ -117,6 +117,12 @@ Saving an entry without changing its command or delay is a no-op: the panel
 says there is nothing to save and does not start the writer, create a backup,
 or change the file's timestamp.
 
+Keyboard actions use a fresh Enter/Space press-and-release pair; holding the
+key does not repeat a removal. Changing the selected entry or action, refreshing
+the list, losing keyboard focus or starting a write cancels a pending activation.
+A refreshed list resets the row action to Change instead of keeping Remove
+selected on the next entry.
+
 The reader refuses a snapshot that cannot round-trip through its JSON string
 without changing a byte (invalid UTF-8, including a character split by the
 64 KiB read cap). It reports an unreadable-file error and changes nothing.
@@ -395,6 +401,7 @@ settle -- every claim that needs a running Hyprland session to confirm.
 ./test/runners-shape.sh    # runnerOut/runnerErr, run through a real bash
 ./test/write-argv.sh       # the write's argv, against a real /proc/<pid>/cmdline
 python3 -B test/test-install-recovery.py  # isolated rollback/concurrency faults
+python3 -B test/run-activation-tests.py   # Qt Quick keys + shipped Omarchy dispatcher
 ./test/mutations.sh        # every test above, checked against its own mutation
 ```
 

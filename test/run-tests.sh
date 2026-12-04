@@ -2250,7 +2250,7 @@ test_install_copies_the_plugin_into_the_sandbox() {
               "$([[ -d "$target" ]] && echo yes || echo no)" "yes"
     for f in manifest.json README.md LICENSE preview.png \
              screenshots/overview.png screenshots/application-search.png \
-             screenshots/edit-entry.png BarWidget.qml Panel.qml ApplicationPicker.qml \
+             screenshots/edit-entry.png BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
              Runners.qml Model.js bin/omarchy-autostart-apps \
              bin/omarchy-autostart-windows \
              bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write; do
@@ -2290,7 +2290,7 @@ test_install_refuses_an_incomplete_source_without_replacing_the_target() {
     mkdir -p "$broken"
     local item
     for item in install manifest.json README.md LICENSE CHECKLIST.md preview.png \
-                BarWidget.qml Panel.qml ApplicationPicker.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
         cp -r "$root/$item" "$broken/"
     done
     rm "$broken/ApplicationPicker.qml"
@@ -2307,6 +2307,15 @@ test_install_refuses_an_incomplete_source_without_replacing_the_target() {
               "complete"
 
     cp "$root/ApplicationPicker.qml" "$broken/ApplicationPicker.qml"
+    rm "$broken/ActivationKeyGuard.qml"
+    status=0
+    "$broken/install" >/dev/null 2>&1 || status=$?
+    assert_eq "install: a missing activation guard is refused" \
+              "$([[ $status -ne 0 ]] && echo refused || echo ACCEPTED)" "refused"
+    assert_eq "install: the target survives a missing-guard refusal" \
+              "$(cat "$target/keep-marker" 2>/dev/null || echo MISSING)" \
+              "known-good-install"
+    cp "$root/ActivationKeyGuard.qml" "$broken/ActivationKeyGuard.qml"
     rm "$broken/bin/omarchy-autostart-hypr-write"
     status=0
     "$broken/install" >/dev/null 2>&1 || status=$?
@@ -2402,7 +2411,7 @@ test_install_removes_what_the_plugin_no_longer_ships() {
     mkdir -p "$ref"
     local item
     for item in manifest.json README.md LICENSE CHECKLIST.md preview.png screenshots \
-                BarWidget.qml Panel.qml ApplicationPicker.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
         [[ -e "$root/$item" ]] || continue
         cp -r "$root/$item" "$ref/"
     done

@@ -711,6 +711,12 @@ Panel {
         }
         return out
     }
+    onKeyboardEntriesChanged: {
+        if (activationGuard) activationGuard.cancel()
+        // A numeric row can now refer to a different command. Never carry a
+        // destructive action across a refreshed list, even at the same index.
+        root.keyboardAction = 0
+    }
 
     function keyboardNormalize() {
         if (root.keyboardEntries.length === 0) {
@@ -897,9 +903,28 @@ Panel {
             onCloseRequested: root.keyboardClose()
             onTabRequested: function(direction) { root.switchPanel(direction) }
             onMoveRequested: function(dx, dy) { root.keyboardMove(dx, dy) }
-            onActivateRequested: root.keyboardActivate()
+            // forwardTo runs before the inherited Keys.onPressed handler.
+            // That handler emits no KeyEvent, so its activation signal alone
+            // must never authorize a destructive operation.
+            Keys.forwardTo: [activationGuard]
+            onActivateRequested: {}
             onDeleteRequested: root.keyboardDelete()
             onTextKey: function(text, modifiers) { root.keyboardText(text) }
+
+            ActivationKeyGuard {
+                id: activationGuard
+                blocked: !root.opened || !keyCatcher.activeFocus
+                         || keyCatcher.blocked || root.autostartBusy
+                context: {
+                    var entry = root.keyboardSelectedEntry()
+                    return JSON.stringify([root.keyboardSection, root.keyboardIndex,
+                                           root.keyboardAction, root.autostartEditLine,
+                                           entry ? entry.file : "",
+                                           entry ? entry.line : -1,
+                                           entry ? entry.raw : ""])
+                }
+                onActivated: root.keyboardActivate()
+            }
 
             // The shipped idiom (audio/Panel.qml:694, monitor/Panel.qml:516):
             // a ScrollView's inner Flickable stays interactive even when the

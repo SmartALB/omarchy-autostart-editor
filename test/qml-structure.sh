@@ -2046,6 +2046,27 @@ else
   ok "application picker: the panel does not instantiate every installed application"
 fi
 
+# Activation must cross the raw-event guard, not the platform signal which
+# has already lost isAutoRepeat. Runtime forwarding is exercised separately.
+if grep -qE 'Keys\.forwardTo:[[:space:]]*\[activationGuard\]' <<<"$stripped_panel" \
+   && grep -qE 'onActivateRequested:[[:space:]]*\{[[:space:]]*\}' <<<"$stripped_panel" \
+   && grep -qE 'onActivated:[[:space:]]*root\.keyboardActivate\(\)' <<<"$stripped_panel"; then
+  ok "activation: raw key guard is the only keyboard activation route"
+else
+  bad "activation: raw key guard is the only keyboard activation route" \
+      "missing forwardTo, inert legacy signal or guarded activation"
+fi
+entries_changed="$(sed -n '/^    onKeyboardEntriesChanged: {/,/^    }/p' <<<"$stripped_panel")"
+if grep -qE 'activationGuard\.cancel\(\)' <<<"$entries_changed" \
+   && grep -qE 'root\.keyboardAction[[:space:]]*=[[:space:]]*0' <<<"$entries_changed" \
+   && grep -qE 'entry[[:space:]]*\?[[:space:]]*entry\.raw' <<<"$stripped_panel" \
+   && grep -qE 'keyCatcher\.blocked[[:space:]]*\|\|[[:space:]]*root\.autostartBusy' <<<"$stripped_panel"; then
+  ok "activation: refreshed entries and blocked/busy state disarm the target"
+else
+  bad "activation: refreshed entries and blocked/busy state disarm the target" \
+      "missing entry-change cancellation, raw entry identity or busy gate"
+fi
+
 # 46 -- failed process starts produce no collector answer. The reader must
 #       invalidate its old writable snapshot before starting, and the writer's
 #       onExited fallback must release both the busy gate and stdin hand-off.
