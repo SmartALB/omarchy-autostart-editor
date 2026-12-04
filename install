@@ -37,7 +37,7 @@
 set -euo pipefail
 
 ID="smartalb.autostart"
-SOURCE="$(cd "$(dirname "$0")" && pwd)"
+SOURCE="$(cd "$(dirname "$0")" && pwd -P)"
 PLUGINS="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
 TARGET="$PLUGINS/$ID"
 
@@ -150,30 +150,47 @@ else
     # whole of what gets installed -- which is what makes it worth reading.
     for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
                 Runners.qml Model.js; do
-        if [[ ! -f "$SOURCE/$item" ]]; then
+        if [[ ! -f "$SOURCE/$item" || -L "$SOURCE/$item" ]]; then
             echo "install: required plugin file is missing or not a file: $item" >&2
             exit 1
         fi
     done
-    if [[ ! -d "$SOURCE/bin" ]]; then
+    if [[ ! -d "$SOURCE/bin" || -L "$SOURCE/bin" ]]; then
         echo "install: required plugin directory is missing or not a directory: bin" >&2
         exit 1
     fi
     for item in omarchy-autostart-apps omarchy-autostart-windows \
                 omarchy-autostart-hypr omarchy-autostart-hypr-write; do
-        if [[ ! -f "$SOURCE/bin/$item" ]]; then
+        if [[ ! -f "$SOURCE/bin/$item" || -L "$SOURCE/bin/$item" ]]; then
             echo "install: required helper is missing or not a file: bin/$item" >&2
             exit 1
         fi
     done
+    if [[ -n "$(find "$SOURCE/bin" -type d \( -name .git -o -name node_modules \) -prune -o -type l -print -quit)" ]]; then
+        echo "install: helper symlinks are not supported; nothing was replaced" >&2
+        exit 1
+    fi
     for item in manifest.json README.md LICENSE CHECKLIST.md preview.png screenshots \
                 BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
         [[ -e "$SOURCE/$item" ]] || continue
+        if [[ -L "$SOURCE/$item" ]]; then
+            echo "install: refusing source symlink: $item" >&2
+            exit 1
+        fi
         cp -r "$SOURCE/$item" "$STAGE/"
     done
     if [[ -d "$STAGE/bin" ]]; then
+        for item in "$STAGE"/bin/*; do
+            [[ ! -L "$item" ]] || { echo "install: refusing staged helper symlink: $item" >&2; exit 1; }
+        done
         chmod +x "$STAGE"/bin/*
     fi
+    for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
+                Runners.qml Model.js bin/omarchy-autostart-apps bin/omarchy-autostart-windows \
+                bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write; do
+        [[ -f "$STAGE/$item" && ! -L "$STAGE/$item" ]] \
+            || { echo "install: incomplete staged plugin: $item" >&2; exit 1; }
+    done
 
     # Park whatever is there, then swap. `mv` INTO the mktemp'd directory
     # rather than onto its name: reserving a free name and then renaming onto

@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import importlib.util
 
 root = Path(__file__).resolve().parents[1]
 dispatcher = Path(os.environ.get(
@@ -20,8 +21,17 @@ with tempfile.TemporaryDirectory(
 ) as name:
     sandbox = Path(name)
     for source in (dispatcher, root / "ActivationKeyGuard.qml",
-                   root / "test/tst_activation.qml"):
+                   root / "Model.js", root / "test/tst_activation.qml"):
         shutil.copy2(source, sandbox / source.name)
+    spec = importlib.util.spec_from_file_location("panel_extract", root / "test/run-draft-tests.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    functions = []
+    for function in ("captureRemove", "autostartRemoveCaptured", "autostartOperation", "restorePickerFocus"):
+        text = module.extract(function)
+        functions.append(text.split(" = ", 1)[1])
+    fixture = sandbox / "tst_activation.qml"
+    fixture.write_text(fixture.read_text().replace("// PANEL_POINTER_FUNCTIONS", "\n".join(functions)))
     env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"}
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                 "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"):

@@ -81,9 +81,11 @@ readonly CHMOD=/usr/bin/chmod
 readonly CP=/usr/bin/cp
 readonly GETFACL=/usr/bin/getfacl
 readonly DATE=/usr/bin/date
+readonly FLOCK=/usr/bin/flock
 readonly GREP=/usr/bin/grep
 readonly HEAD=/usr/bin/head
 readonly JQ=/usr/bin/jq
+readonly LN=/usr/bin/ln
 readonly MKTEMP=/usr/bin/mktemp
 readonly MV=/usr/bin/mv
 readonly RM=/usr/bin/rm
@@ -142,6 +144,7 @@ BACKUP_AUTHOR="smartalb-autostart"
 # can never remove one. A rescued file is the only copy of a state nobody else
 # saved; nothing in this script deletes it, ever.
 RESCUE_AUTHOR="smartalb-autostart-rescued"
+DISPLACED_AUTHOR="smartalb-autostart-displaced"
 BACKUP_GLOB="autostart.lua.$BACKUP_AUTHOR.*.bak"
 # ANCHORED, and the anchors are the whole point: a name that merely CONTAINS
 # the pattern -- "x.autostart.lua.smartalb-autostart.20260903-101810.bak", or
@@ -240,6 +243,9 @@ publish_delay() {
 STAGEFILE=""   # the candidate, staged beside the destination
 BACKUPTMP=""   # the backup, staged beside the destination before it is named
 SNAPSHOTFILE="" # validated original bytes; owner-only and never published
+PUBLISH_IN_FLIGHT=false
+CANDIDATE_IDENT=""
+CANDIDATE_FD_PATH=""
 # THE DESCRIPTOR HELD OPEN ON THE DESTINATION, and the /proc path that reaches
 # it. Not in the trap, deliberately: the two above are FILES left in the user's
 # directory if nobody removes them, and a descriptor is not -- the kernel
@@ -248,7 +254,16 @@ SNAPSHOTFILE="" # validated original bytes; owner-only and never published
 TARGETFD=""
 TARGET_FD_PATH=""
 cleanup() {
-    [[ -n "${STAGEFILE:-}" ]] && "$RM" -f -- "$STAGEFILE"
+    if [[ -n "${STAGEFILE:-}" ]]; then
+        # An interrupted exchange can already have moved a newer original
+        # onto this name. Only delete an object proven to remain our candidate.
+        if [[ "$PUBLISH_IN_FLIGHT" != true ]] \
+           || [[ "$("$STAT" -c '%d:%i' -- "$STAGEFILE" 2>/dev/null)" == "$CANDIDATE_IDENT" ]]; then
+            "$RM" -f -- "$STAGEFILE"
+        else
+            printf 'Interrupted publication: displaced version preserved at %s\n' "$STAGEFILE" >&2
+        fi
+    fi
     [[ -n "${BACKUPTMP:-}" ]] && "$RM" -f -- "$BACKUPTMP"
     [[ -n "${SNAPSHOTFILE:-}" ]] && "$RM" -f -- "$SNAPSHOTFILE"
     return 0
@@ -505,8 +520,8 @@ remove_our_backup() {
 #                             follow, exactly like `mv -T`.
 #
 # THE EXPECTED CASE is that the replaced object is the file this write
-# validated -- same inode, same mtime. Its bytes are already in the backup
-# taken from the descriptor, so the copy at the staged name is redundant and
+# validated -- same inode, same mtime AND same fingerprint. Its bytes are in
+# the backup taken from the sealed snapshot, so the displaced copy is redundant and
 # is removed.
 #
 # THE OTHER CASE is the one the reviewer's second finding is about: something
@@ -517,8 +532,10 @@ remove_our_backup() {
 # Nothing on this path deletes it: if it cannot be renamed it is left exactly
 # where it is and that path is what the caller is told.
 RESCUED_PATH=""
+DISPLACED_PATH=""
 publish_check_replaced() {
-    local replaced="$1" want_inode="$2" want_mtime="$3" got base
+    local replaced="$1" want_inode="$2" want_mtime="$3" want_sha256="$4" want_access="$5"
+    local got base hash got_access author="$RESCUE_AUTHOR" changed=true
     RESCUED_PATH=""
     # NANOSECONDS, and LC_ALL=C so the decimal separator is a dot whatever the
     # session's locale is. In whole seconds a rewrite in place inside the same
@@ -526,19 +543,32 @@ publish_check_replaced() {
     # which is the finding this whole function exists to answer, reintroduced
     # by a unit that was too coarse.
     got="$(LC_ALL=C "$STAT" -c '%i %.9Y' -- "$replaced" 2>/dev/null)" || got="unreadable"
-    if [[ "$got" == "$want_inode $want_mtime" ]]; then
-        # The file we validated, and the backup already holds it.
-        "$RM" -f -- "$replaced"
-        return 0
+    hash=""
+    if [[ ! -L "$replaced" && -f "$replaced" ]]; then
+        hash="$("$SHA256SUM" "$replaced" 2>/dev/null)" || hash=""
+        hash="${hash%% *}"
     fi
-    # NOT the file we validated. Keep it.
-    if base="$(backup_name_for_now "$RESCUE_AUTHOR")" \
-       && "$MV" -T -- "$replaced" "$HYPR_DIR/$base"; then
-        RESCUED_PATH="$HYPR_DIR/$base"
+    got_access="$(access_metadata "$replaced")" || got_access="unreadable"
+    if [[ "$got" == "$want_inode $want_mtime" && "$hash" == "$want_sha256" \
+          && "$got_access" == "$want_access" ]]; then
+        author="$DISPLACED_AUTHOR"
+        changed=false
+    fi
+    # Even a matching hash cannot rule out a later write through an external
+    # descriptor opened before exchange. Retain the inode in ALL cases.
+    if base="$(publish_recovery "$replaced" "$author")"; then
+        DISPLACED_PATH="$HYPR_DIR/$base"
     else
         # No free name, or the rename failed. The bytes matter more than the
         # name: leave the file at the staged path and report THAT.
-        RESCUED_PATH="$replaced"
+        DISPLACED_PATH="$replaced"
+    fi
+    if [[ "$changed" == true ]]; then RESCUED_PATH="$DISPLACED_PATH"; fi
+    if [[ "$got_access" != "$want_access" ]]; then
+        # A concurrent restriction must not silently revert to our earlier ACL.
+        # Operate on the held candidate descriptor, never a re-resolved path.
+        "$SETFACL" --set=u::rw-,g::---,o::--- -- "$CANDIDATE_FD_PATH" \
+            || err "write-failed" "publication completed but concurrent access changes could not be narrowed; displaced version preserved at $DISPLACED_PATH"
     fi
     return 0
 }
@@ -570,7 +600,7 @@ prune_our_backups() {
     (( ${#names[@]} > keep )) || return 0
     # By NAME, newest first -- see the comment on BACKUP_AUTHOR for why not by
     # mtime.
-    mapfile -t sorted < <(printf '%s\n' "${names[@]}" | "$SORT" -r)
+    mapfile -t sorted < <(printf '%s\n' "${names[@]}" | "$SORT" -Vr)
     for (( i = keep; i < ${#sorted[@]}; i++ )); do
         remove_our_backup "${sorted[$i]}" || true
     done
@@ -616,18 +646,62 @@ name_is_free() {
 #
 # "Taken" is name_is_free's answer, not `-e`'s; see the comment on it.
 backup_name_for_now() {
-    local author="${1:-$BACKUP_AUTHOR}" stamp base n
+    local author="${1:-$BACKUP_AUTHOR}" stamp base n path tail highest=0 prefix
     if [[ -n "$STAMP_OVERRIDE" ]]; then
         stamp="$STAMP_OVERRIDE"
     else
         stamp="$("$DATE" +%Y%m%d-%H%M%S 2>/dev/null)" || return 1
     fi
     [[ "$stamp" =~ ^[0-9]{8}-[0-9]{6}$ ]] || return 1
-    base="autostart.lua.$author.$stamp.bak"
-    if name_is_free "$base"; then printf '%s\n' "$base"; return 0; fi
-    for (( n = 2; n <= 50; n++ )); do
-        base="autostart.lua.$author.$stamp-$n.bak"
+    prefix="autostart.lua.$author.$stamp"
+    # Never recycle a lower collision number while higher numbers survive
+    # pruning; otherwise a newly reused bare name would sort as the oldest.
+    for path in "$HYPR_DIR/$prefix.bak" "$HYPR_DIR/$prefix"-*.bak; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        tail="${path##*/}"
+        tail="${tail#"$prefix"}"
+        if [[ "$tail" == ".bak" ]]; then
+            (( highest < 1 )) && highest=1
+        elif [[ "$tail" =~ ^-([0-9]{1,6})\.bak$ ]]; then
+            n=$((10#${BASH_REMATCH[1]}))
+            (( n > highest )) && highest="$n"
+        fi
+    done
+    for (( n = highest + 1; n <= 50; n++ )); do
+        if (( n == 1 )); then base="$prefix.bak"
+        else base="$prefix-$n.bak"; fi
         if name_is_free "$base"; then printf '%s\n' "$base"; return 0; fi
+    done
+    return 1
+}
+
+# link(2) creates a name only if absent. Unlike check-then-mv it cannot replace
+# a concurrently published recovery file, including a symlink or directory.
+publish_recovery() {
+    local source="$1" author="$2" base attempt
+    for (( attempt = 0; attempt < 50; attempt++ )); do
+        base="$(backup_name_for_now "$author")" || return 1
+        if "$LN" -P -T -- "$source" "$HYPR_DIR/$base" 2>/dev/null; then
+            "$RM" -f -- "$source" || true
+            printf '%s\n' "$base"
+            return 0
+        fi
+        # A collision is retryable; other link failures must preserve source.
+        [[ -e "$HYPR_DIR/$base" || -L "$HYPR_DIR/$base" ]] || return 1
+    done
+    return 1
+}
+
+matching_backup() {
+    local path hash
+    for path in "$HYPR_DIR/"$BACKUP_GLOB; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        is_our_backup "${path##*/}" || continue
+        [[ "$(access_metadata "$path")" == "$target_access" ]] || continue
+        hash="$("$SHA256SUM" "$path" 2>/dev/null)" || continue
+        [[ "${hash%% *}" == "$current_sha256" ]] || continue
+        printf '%s\n' "${path##*/}"
+        return 0
     done
     return 1
 }
@@ -670,6 +744,8 @@ cmd_write() {
     # quality: malformed input is a usage error and a mismatch is stale.
     [[ -z "$expect_sha256" || "$expect_sha256" =~ ^[0-9a-f]{64}$ ]] \
         || { usage; exit 2; }
+    [[ -z "$STAMP_OVERRIDE" || "$STAMP_OVERRIDE" =~ ^[0-9]{8}-[0-9]{6}$ ]] \
+        || err "write-failed" "invalid backup timestamp; nothing was written"
 
     local luac
     luac="$(resolve_luac)" \
@@ -685,6 +761,16 @@ cmd_write() {
         || err "hypr-dir-symlink" \
                "$HYPR_DIR is a symbolic link; this writer supports only a real Hyprland configuration directory -- edit autostart.lua by hand or replace the directory link with a real directory"
     check_permissions "$HYPR_DIR" "directory"
+    # Serialize plugin writers and retention, not external editors. Keep this
+    # inode permanently so waiting writers cannot split into separate locks.
+    local lock_fd
+    [[ ! -L "$HYPR_DIR/.smartalb-autostart-write.lock" ]] \
+        || err "write-failed" "refusing a symlink at the writer lock"
+    (umask 077; : >> "$HYPR_DIR/.smartalb-autostart-write.lock") \
+        || err "write-failed" "could not create the writer lock"
+    exec {lock_fd}>>"$HYPR_DIR/.smartalb-autostart-write.lock" \
+        || err "write-failed" "could not open the writer lock"
+    "$FLOCK" -x "$lock_fd" || err "write-failed" "could not acquire the writer lock"
 
     # The file must ALREADY EXIST. This writer does line surgery against bytes
     # that were read, and a file the panel never read is not something it may
@@ -922,15 +1008,20 @@ cmd_write() {
         || err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"
     [[ "$(access_metadata "$BACKUPTMP")" == "$target_access" ]] \
         || err "write-failed" "backup access permissions changed while copying $TARGET; nothing was written"
-    "$MV" -T -f -- "$BACKUPTMP" "$backup_path" \
-        || err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"
+    local existing_backup
+    if existing_backup="$(matching_backup)"; then
+        "$RM" -f -- "$BACKUPTMP"
+        backup_base="$existing_backup"
+    else
+        backup_base="$(publish_recovery "$BACKUPTMP" "$BACKUP_AUTHOR")" \
+            || err "write-failed" "could not publish a non-replacing backup of $TARGET; nothing was written"
+    fi
+    backup_path="$HYPR_DIR/$backup_base"
     # Named: the staged backup path no longer exists, so take it out of
     # cleanup's hands rather than have it remove the backup we just took.
     BACKUPTMP=""
-    # Bound the set immediately, not only after publish. Every refusal below
-    # intentionally keeps this validated state, so pruning only on success
-    # would let repeated exchange failures grow the directory without limit.
-    prune_our_backups "$backup_base"
+    # Failed writes do not evict historical states. Identical states reuse a
+    # verified backup, so retries cannot grow duplicates without bound.
 
     # THE RE-CHECK IMMEDIATELY BEFORE THE PUBLISH. It is the cheap half, and
     # what it is for is the COMMON case: anything slower than a rename that
@@ -1000,19 +1091,22 @@ cmd_write() {
     #     of versions that can be overwritten with nothing said, which is what
     #     the finding asked for.
     #
-    # WHY NOT flock. It was considered and it is not here. A lock serialises
-    # only writers that take it: the two writers it could order are two panel
-    # writes, and those are ALREADY handled without it -- the second one's
-    # inode/mtime re-check above refuses cleanly. The writer this fix is about
-    # is the user's own editor, which takes no lock of ours, so a lock file
-    # beside the user's Hyprland configuration would buy nothing and would
-    # have to be cleaned up on every exit path.
+    # The persistent lock serializes plugin writers and history maintenance.
+    # It does NOT serialize the user's external editor; snapshot checks and
+    # rescue still protect that independent concurrency boundary.
     #
     # -T on both branches for the reason the old comment gave: without
     # --no-target-directory a $TARGET that became a symlink to a DIRECTORY in
     # the meantime would take the staged file INSIDE it and leave the link
     # standing as the user's autostart.lua.
     local publish_mode="exchange"
+    CANDIDATE_IDENT="$("$STAT" -c '%d:%i' -- "$STAGEFILE")" \
+        || err "write-failed" "could not identify the publication candidate"
+    local candidate_fd
+    exec {candidate_fd}<"$STAGEFILE" \
+        || err "write-failed" "could not hold the publication candidate"
+    CANDIDATE_FD_PATH="/proc/self/fd/$candidate_fd"
+    PUBLISH_IN_FLIGHT=true
     if [[ "$NO_EXCHANGE" != "1" ]] \
        && "$MV" --exchange -T -- "$STAGEFILE" "$TARGET" 2>/dev/null; then
         # The staged name now holds the file that WAS the user's autostart.lua,
@@ -1020,7 +1114,7 @@ cmd_write() {
         # over by name.
         local replaced="$STAGEFILE"
         STAGEFILE=""
-        publish_check_replaced "$replaced" "$target_inode" "$target_mtime_ns"
+        publish_check_replaced "$replaced" "$target_inode" "$target_mtime_ns" "$current_sha256" "$target_access"
     else
         # TWO REASONS AN EXCHANGE FAILS, AND THEY NEED DIFFERENT ANSWERS.
         #
@@ -1072,8 +1166,7 @@ cmd_write() {
         || err "write-failed" "$TARGET vanished immediately after it was written"
     [[ "$mtime" =~ ^[0-9]+$ ]] || err "write-failed" "implausible modification time"
 
-    # Repeat after publish as a harmless belt. The first pass above is the one
-    # that also bounds backups retained by a later refusal.
+    # Only a successful publication may evict older historical snapshots.
     prune_our_backups "$backup_base"
 
     # TWO FIELDS MORE THAN BEFORE, and both are answers to the second finding.
@@ -1081,9 +1174,9 @@ cmd_write() {
     # weaker "rename" fallback. `rescued` is empty on every ordinary write and
     # names a file only when a version that appeared after validation was
     # preserved instead of discarded; the panel words it for the user.
-    ok --argjson m "$mtime" --arg b "$backup_path" --arg r "$RESCUED_PATH" \
+    ok --argjson m "$mtime" --arg b "$backup_path" --arg r "$RESCUED_PATH" --arg d "$DISPLACED_PATH" \
        --arg p "$publish_mode" \
-       '{ok:true,mtime:$m,backup:$b,rescued:$r,publish:$p}'
+       '{ok:true,mtime:$m,backup:$b,rescued:$r,displaced:$d,publish:$p}'
 }
 
 usage() {

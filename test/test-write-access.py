@@ -40,7 +40,7 @@ if tool == "head":
         sys.stdout.buffer.write(b'o.launch_on_start("concurrent-restricted-secret")\n')
         sys.exit(0)
 if tool in ("cp", "chgrp", "setfacl"):
-    record = {"tool": tool, "args": args, "size": dest.stat().st_size}
+    record = {"tool": tool, "args": args, "size": dest.stat().st_size if dest.exists() else -1}
     with open(os.environ["TEST_AUDIT"], "a") as out:
         out.write(json.dumps(record) + "\n")
 if tool == "chgrp":
@@ -55,6 +55,8 @@ if tool == "cp" and "--attributes-only" in args:
 if tool == "cp" and "--preserve=timestamps" in args and ".bak." in dest.name:
     if mode == "restrict-during-backup":
         restrict_original()
+if tool == "cp" and mode == "final-copy-race" and ".smartalb-autostart." in dest.name and dest.name.endswith(".bak"):
+    dest.symlink_to(os.environ["TEST_COPY_VICTIM"])
 if tool == "getfacl" and mode == "acl-inspection-fail":
     sys.exit(1)
 os.execv("/usr/bin/" + tool, [tool, *args])

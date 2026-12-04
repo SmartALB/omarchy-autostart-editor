@@ -1235,7 +1235,9 @@ test_the_stamp_seam_accepts_nothing_but_a_timestamp() {
     # And nothing outside our pattern was created by any of those attempts.
     assert_eq "stamp seam: no file outside our own pattern was created" \
               "$(find "$(hypr_dir)" -maxdepth 1 -type f \
-                 ! -name 'autostart.lua' \
+                  ! -name 'autostart.lua' \
+                  ! -name '.smartalb-autostart-write.lock' \
+                  ! -name 'autostart.lua.smartalb-autostart-displaced.*.bak' \
                  ! -name 'autostart.lua.smartalb-autostart.*.bak' | wc -l)" "0"
     teardown_sandbox
 }
@@ -1716,8 +1718,8 @@ test_the_backup_is_never_written_straight_to_its_final_name() {
     # be the STAGED destination.
     assert_eq "symlink backup: the backup is copied to a staged name first" \
               "$(write_code | grep -cF '"$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$BACKUPTMP"' || true)" "1"
-    assert_eq "symlink backup: and reaches its final name by a rename that replaces a link" \
-              "$(write_code | grep -cF '"$MV" -T -f -- "$BACKUPTMP" "$backup_path"' || true)" "1"
+    assert_eq "symlink backup: recovery publication cannot replace an occupied name" \
+              "$(write_code | grep -cF '"$LN" -P -T -- "$source" "$HYPR_DIR/$base"' || true)" "1"
     # The publish is the same class of defect one line further on: $TARGET was
     # refused as a symlink, but that answer is also about a moment that has
     # passed. Without -T a $TARGET that became a link to a directory in the
@@ -1746,7 +1748,7 @@ test_the_backup_is_never_written_straight_to_its_final_name() {
     # And the staged backup is cleaned up like the staged candidate, or a
     # failed write leaves a dotfile beside the user's Hyprland configuration.
     assert_eq "symlink backup: the staged backup is removed by the exit trap" \
-              "$(write_code | grep -cF '"$RM" -f -- "$BACKUPTMP"' || true)" "1"
+              "$(write_code | sed -n '/^cleanup() {/,/^}/p' | grep -cF '"$RM" -f -- "$BACKUPTMP"' || true)" "1"
     teardown_sandbox
 }
 
@@ -1899,6 +1901,8 @@ test_the_same_file_written_to_under_the_writer_is_refused() {
 # same shape, and the same admission, as the symlink assertions above: they
 # are about the CHARACTERS of the writer, and each is probed in mutations.sh.
 test_the_writer_never_resolves_the_name_twice() {
+    assert_eq "descriptor: all later reads use the held descriptor path" \
+              "$(write_code | grep -cF 'TARGET_FD_PATH="/proc/self/fd/$TARGETFD"' || true)" "1"
     assert_eq "descriptor: the destination is opened once and held" \
               "$(write_code | grep -cF 'exec {TARGETFD}<"$TARGET"' || true)" "1"
     assert_eq "descriptor: the backup is copied from the validated private snapshot" \
@@ -1949,6 +1953,25 @@ test_the_writer_never_resolves_the_name_twice() {
     assert_eq "descriptor: and the re-check reads sub-second precision, not whole seconds" \
               "$(write_code | grep -cF "LC_ALL=C \"\$STAT\" -c '%i %.9Y' -- \"\$TARGET\"" || true)" "1"
 }
+
+test_recovery_name_predicate_rejects_live_and_dangling_links() {
+    setup_sandbox
+    mkdir -p "$(hypr_dir)"
+    local fn
+    fn="$(sed -n '/^name_is_free() {/,/^}/p' "$WRITE_BIN")"
+    printf 'canary\n' > "$SANDBOX/victim"
+    ln -s "$SANDBOX/victim" "$(hypr_dir)/live"
+    ln -s "$SANDBOX/missing" "$(hypr_dir)/dangling"
+    assert_status "recovery name: a live link is occupied" 1 \
+        bash -c "$fn; HYPR_DIR=\"\$1\"; name_is_free live" _ "$(hypr_dir)"
+    assert_status "recovery name: a dangling link is occupied" 1 \
+        bash -c "$fn; HYPR_DIR=\"\$1\"; name_is_free dangling" _ "$(hypr_dir)"
+    assert_status "recovery name: an absent entry is free" 0 \
+        bash -c "$fn; HYPR_DIR=\"\$1\"; name_is_free free" _ "$(hypr_dir)"
+    teardown_sandbox
+}
+
+test_recovery_name_predicate_rejects_live_and_dangling_links
 
 test_write_publishes_a_good_candidate
 test_write_backs_the_old_content_up
@@ -3069,9 +3092,9 @@ test_failed_publishes_keep_the_backup_set_bounded() {
     done
     assert_eq "failed publish backups: every attempt reached the exchange refusal" \
               "${errors:- none}" " none"
-    assert_eq "failed publish backups: repeated refusals still retain only five" \
+    assert_eq "failed publish backups: repeated refusals reuse one identical state" \
               "$(find "$(hypr_dir)" -maxdepth 1 -type f \
-                    -name 'autostart.lua.smartalb-autostart.*.bak' | wc -l)" "5"
+                    -name 'autostart.lua.smartalb-autostart.*.bak' | wc -l)" "1"
     assert_original_untouched "failed publish backups: the user file remains untouched"
     teardown_sandbox
 }
@@ -3083,17 +3106,15 @@ test_pruning_protects_the_backup_just_taken_after_a_clock_correction() {
     local stamp
     for stamp in 20300101-000001 20300101-000002 20300101-000003 \
                  20300101-000004 20300101-000005; do
-        cp "$(autostart_path)" \
-           "$d/autostart.lua.smartalb-autostart.$stamp.bak"
+        printf 'distinct history %s\n' "$stamp" > "$d/autostart.lua.smartalb-autostart.$stamp.bak"
     done
 
     local out
     out="$(write_good_candidate \
            | OMARCHY_AUTOSTART_STAMP=20200101-000001 \
-             OMARCHY_AUTOSTART_NO_EXCHANGE=1 \
-             "$WRITE_BIN" write --expect-mtime "$(autostart_mtime)")"
-    assert_eq "backup clock correction: the publish is refused at exchange" \
-              "$(jq -r .error <<<"$out")" "no-atomic-exchange"
+              "$WRITE_BIN" write --expect-mtime "$(autostart_mtime)")"
+    assert_eq "backup clock correction: the publish succeeds" \
+              "$(jq -r .ok <<<"$out")" "true"
     assert_eq "backup clock correction: the newly taken older-named backup survives" \
               "$([[ -f "$d/autostart.lua.smartalb-autostart.20200101-000001.bak" ]] \
                  && echo protected || echo DELETED)" "protected"

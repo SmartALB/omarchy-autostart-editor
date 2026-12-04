@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import shutil
+import stat
 
 ROOT = Path(__file__).resolve().parents[1]
 ID = "smartalb.autostart"
@@ -181,6 +183,56 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse((self.target / "previous-marker").exists())
             self.assertEqual(self.recoveries(), [])
             self.assertEqual(list(self.plugins.glob(f".{ID}.new.*")), [])
+
+    def test_relative_source_qml_symlink_is_refused_before_replacement(self):
+        source = self.base / "source"
+        shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        shared = self.base / "shared"
+        shared.mkdir()
+        shutil.copy2(source / "Panel.qml", shared / "Panel.qml")
+        (source / "Panel.qml").unlink()
+        (source / "Panel.qml").symlink_to("../shared/Panel.qml")
+        result = subprocess.run(["/bin/bash", str(source / "install")], env=self.env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_previous(self.target)
+        self.assertEqual(self.recoveries(), [])
+
+    def test_helper_symlink_never_changes_external_permissions(self):
+        source = self.base / "source"
+        shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        helper = self.base / "external-helper"
+        helper.write_text("#!/bin/sh\nexit 0\n")
+        helper.chmod(0o640)
+        (source / "bin/omarchy-autostart-apps").unlink()
+        (source / "bin/omarchy-autostart-apps").symlink_to(helper)
+        result = subprocess.run(["/bin/bash", str(source / "install")], env=self.env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o640)
+        self.assert_previous(self.target)
+
+    def test_source_bin_directory_symlink_is_refused(self):
+        source = self.base / "source"
+        shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        external = self.base / "external-bin"
+        (source / "bin").rename(external)
+        (source / "bin").symlink_to(external)
+        result = subprocess.run(["/bin/bash", str(source / "install")], env=self.env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_previous(self.target)
+
+    def test_running_installed_source_through_directory_alias_does_not_replace_itself(self):
+        shutil.copytree(ROOT, self.target, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        alias = self.base / "installed-alias"
+        alias.symlink_to(self.target, target_is_directory=True)
+        result = subprocess.run(["/bin/bash", str(alias / "install")], env=self.env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Already in place", result.stdout)
+        self.assert_previous(self.target)
 
     def test_overlapping_operations_wait_for_install_cleanup(self):
         # Stop the first install AFTER parking the old version. The lock must

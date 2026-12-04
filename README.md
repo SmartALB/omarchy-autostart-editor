@@ -123,11 +123,21 @@ the list, losing keyboard focus or starting a write cancels a pending activation
 A refreshed list resets the row action to Change instead of keeping Remove
 selected on the next entry.
 
+Pointer removal is bound to the generation, hash and raw entry captured when
+the pointer is pressed, not whichever row happens to occupy that position on
+release. Reader requests are serialized and coalesced; superseded results and
+errors never replace the displayed snapshot.
+
 Every configuration reread also closes the inline editor and discards its
 command/delay draft before the reader starts, even if the read later fails.
 Save additionally requires the draft's original read generation, file
 fingerprint and raw entry at the same line. A refreshed snapshot cannot
 silently retarget an old draft to a different startup command.
+
+An older write completion never clears a newer Add draft or interrupts a
+picker opened meanwhile. In that case the draft stays in place and the panel
+asks for an explicit refresh before another write. Failed outer process starts
+release pending/busy state even when no exit or collector signal is delivered.
 
 The reader refuses a snapshot that cannot round-trip through its JSON string
 without changing a byte (invalid UTF-8, including a character split by the
@@ -147,8 +157,10 @@ Four things stand between a change and your next login:
 3. The candidate is compiled with `luac5.1 -p` **before** anything is renamed
    into place. `-p` parses without executing. A file that would not compile is
    never published, and the original is left byte for byte as it was.
-4. **Every write takes its own dated backup** and the file is replaced by an
-   atomic rename. The newest five are kept and older ones pruned:
+4. **Every write requires a dated backup of its validated state** and the file
+   is replaced by an atomic exchange. An identical state with identical access
+   metadata may reuse an existing backup. After successful publication the
+   newest five are kept and older ones pruned:
 
    ```
    autostart.lua.smartalb-autostart.20260903-101810.bak
@@ -166,6 +178,32 @@ Four things stand between a change and your next login:
    The panel always supplies this fingerprint. The low-level writer CLI keeps
    `--expect-sha256` optional only for compatibility with older developer test
    calls; it is not the production panel contract.
+
+Backups and rescued copies are published with an atomic non-replacing hard
+link; a colliding name is retried and never overwritten. Collision suffixes
+are ordered numerically and are not recycled while higher suffixes remain.
+Failed saves never prune existing history. Retries reuse an identical state
+instead of filling the history with duplicates; distinct failed snapshots may
+temporarily leave more than five backups until the next successful save.
+The persistent `.smartalb-autostart-write.lock` serializes plugin writers and
+retention, but does not lock external editors. It is intentionally not deleted.
+
+The writer checks a displaced original's content hash, access metadata, inode
+and modification time. Even a matching original is retained under
+`autostart.lua.smartalb-autostart-displaced.*.bak`, because an editor may still
+write through an already-open descriptor after the check. These displaced inode
+copies, like rescued versions, are **not automatically pruned**. They cost one
+additional retained original per successful save; remove them manually only
+when no editor or other writer can still be using those versions.
+
+Detected concurrent access changes are reported as a rescue and the held
+candidate is narrowed to owner-only access. This is post-exchange detection:
+it does not claim an atomic ACL transaction with non-cooperating external
+editors or eliminate the final metadata-check/exchange window.
+
+If interrupted during the exchange, cleanup
+only deletes a staged object still proven to be its own candidate; an ambiguous
+displaced version is retained and its path is printed instead.
 
 The replacement and published backup also preserve the original owner, group,
 mode and access ACL. Original bytes are first captured in an owner-only private
@@ -196,7 +234,7 @@ reloads nothing.
   `/usr/bin/luac5.4` are accepted as fallbacks, each verified by running it
   rather than by trusting its name.
 - **`cmp`** for the reader's byte-exact UTF-8 round-trip check, and **`flock`**
-  for serializing the developer install/uninstall scripts.
+  for serializing developer install/uninstall and plugin writer operations.
 - **`getfacl` and `setfacl`** for preserving and checking access ACLs, plus
   **`chgrp`** for the original owning group. The ACL tools are supplied by
   Arch's `acl` package, normally already installed as a systemd dependency.
@@ -209,7 +247,7 @@ reloads nothing.
   (The backup pruner refuses by a different route -- an anchored match on the
   file name -- and needs no external command for it.)
 - **`bash`, `timeout`, and the usual coreutils** -- `awk`, `chmod`, `cp`,
-   `date`, `env`, `find`, `grep`, `head`, `mktemp`, `mv`, `rm`, `sed`, `sleep`,
+   `date`, `env`, `find`, `grep`, `head`, `ln`, `mktemp`, `mv`, `rm`, `sed`, `sleep`,
     `sha256sum`, `sort`, `stat`, `touch`, `tr`, `wc`. All present on any Omarchy install; none of them
   is optional and none is fetched. Every one of them is invoked by an
   **absolute path** from a block at the top of each script, and each script
@@ -259,6 +297,9 @@ and the installed-applications picker to save you typing a command out.
   is shown as it stands, with the reason.
 - A command may be at most 500 characters, and must be writable as a readable
   Lua string literal.
+- Decimal Lua escapes are decoded as bytes and then strictly as UTF-8, including
+  multi-byte characters. Non-UTF-8 values and version-specific `\x` escapes are
+  shown as non-editable rather than guessing their meaning across Lua engines.
 - The panel edits `autostart.lua` and nothing else. It is not a window-rule
   editor and it does not pin workspaces to monitors -- for those, edit
   `windowrules.lua` and `workspaces.lua` by hand. It does not read them
@@ -349,6 +390,9 @@ If publication fails, the installer tries to put the previous version back.
 If restoration also fails or the destination is occupied, it retains the
 previous installation under `.smartalb.autostart.old.*/previous` beside the
 target and prints its exact recovery path. It does not delete that copy.
+Required source files, the helper directory and helpers must be real files or
+directories, not symlinks. The staged required files are checked again before
+replacement, and executable bits are applied only to staged real helpers.
 
 ### Removal
 
@@ -377,7 +421,7 @@ file in it:
 ```
 ~/.config/hypr/autostart.lua        read, and written one line at a time
 ~/.config/hypr/autostart.lua.smartalb-autostart.<date>-<time>.bak
-                                    one per write, newest five kept
+                                    validated states; newest five after success
 ```
 
 That file holds **command lines that are run as you when your session
@@ -419,6 +463,14 @@ settle -- every claim that needs a running Hyprland session to confirm.
 
 ## Tests
 
+Run all twelve functional suites through one entry point; add the complete
+mutation gate for release verification:
+
+```bash
+./test/run-all.sh
+./test/run-all.sh --mutations
+```
+
 ```bash
 ./test/run-tests.sh        # the bin/ scripts, the manifest, install/uninstall
 ./test/run-qml-tests.sh    # Model.js, headless, in the Qt6 engine
@@ -429,6 +481,9 @@ python3 -B test/test-install-recovery.py  # isolated rollback/concurrency faults
 python3 -B test/run-activation-tests.py   # Qt Quick keys + shipped Omarchy dispatcher
 python3 -B test/run-draft-tests.py        # actual panel draft/read/save functions, I/O stubbed
 python3 -B test/test-write-access.py      # isolated group/ACL and failure-injection tests
+python3 -B test/test-recovery-integrity.py # signals, collisions, distinct history and suffix ordering
+./test/run-ui-tests.sh                   # actual serialized read/write/failure lifecycle functions
+python3 -B test/qml-bindings.py           # complete QML files: syntax/duplicate-binding gate
 ./test/mutations.sh        # every test above, checked against its own mutation
 ```
 

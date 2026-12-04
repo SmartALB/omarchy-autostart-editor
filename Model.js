@@ -442,24 +442,31 @@ function luaStringAt(line, start) {
     var i = start + 1;
     while (i < line.length) {
         var c = line.charAt(i);
-        if (c === quote) return { value: out, next: i + 1 };
-        if (c !== "\\") { out += c; i += 1; continue; }
+        if (c === quote) {
+            try { return { value: decodeURIComponent(out), next: i + 1 }; }
+            catch (e) { return null; } // Lua bytes are not lossless UTF-8.
+        }
+        if (c !== "\\") {
+            var literalStart = i;
+            while (i < line.length && line.charAt(i) !== quote && line.charAt(i) !== "\\") i++;
+            try { out += encodeURIComponent(line.slice(literalStart, i)); }
+            catch (e) { return null; }
+            continue;
+        }
         // An escape. A backslash as the last character on the line is an
         // unterminated literal or Lua's line continuation -- neither is
         // something this reader claims to understand.
         if (i + 1 >= line.length) return null;
         var e = line.charAt(i + 1);
         if (LUA_SIMPLE_ESCAPES.hasOwnProperty(e)) {
-            out += LUA_SIMPLE_ESCAPES[e];
+            out += encodeURIComponent(LUA_SIMPLE_ESCAPES[e]);
             i += 2;
             continue;
         }
         if (e === "x") {
-            var hex = line.substr(i + 2, 2);
-            if (!/^[0-9A-Fa-f][0-9A-Fa-f]$/.test(hex)) return null;
-            out += String.fromCharCode(parseInt(hex, 16));
-            i += 4;
-            continue;
+            // \x differs between Lua 5.1 and later engines. Never guess which
+            // byte value a user's runtime gives this version-specific syntax.
+            return null;
         }
         if (e >= "0" && e <= "9") {
             // Up to three decimal digits, Lua's \ddd.
@@ -472,7 +479,7 @@ function luaStringAt(line, start) {
             }
             var code = parseInt(digits, 10);
             if (code > 255) return null;
-            out += String.fromCharCode(code);
+            out += "%" + ("0" + code.toString(16)).slice(-2);
             i = j;
             continue;
         }

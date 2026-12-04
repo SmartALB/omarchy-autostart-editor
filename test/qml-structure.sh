@@ -2069,11 +2069,12 @@ fi
 
 # 46 -- failed process starts produce no collector answer. The reader must
 #       invalidate its old writable snapshot before starting, and the writer's
-#       onExited fallback must release both the busy gate and stdin hand-off.
+#       running-false finalizer must release both busy and stdin even without
+#       a started/exited signal (genuine FailedToStart).
 read_body="$(fn_body readHypr <<<"$stripped_panel")"
 clear_line="$(grep -nE 'root\.hyprSections[[:space:]]*=[[:space:]]*\[\]' <<<"$read_body" \
     | head -1 | cut -d: -f1)"
-read_start_line="$(grep -nE 'hyprProc\.running[[:space:]]*=[[:space:]]*true' <<<"$read_body" \
+read_start_line="$(grep -nE 'root\.pumpHyprRead\(\)' <<<"$read_body" \
     | head -1 | cut -d: -f1)"
 if [[ -n "$clear_line" && -n "$read_start_line" ]] \
    && (( clear_line < read_start_line )) \
@@ -2083,16 +2084,18 @@ else
   bad "failed start: a reader reload invalidates the old writable snapshot first" \
       "snapshot clear at ${clear_line:-none}, process start at ${read_start_line:-none}, or counted(0) missing"
 fi
+writer_settle="$(fn_body settleAutostartWrite <<<"$stripped_panel")"
 writer_busy_clears="$(grep -cE 'root\.autostartBusy[[:space:]]*=[[:space:]]*false' \
-    <<<"$write_proc_block" || true)"
+    <<<"$writer_settle" || true)"
 writer_pending_clears="$(grep -cE 'autostartWriteProc\.pendingContent[[:space:]]*=[[:space:]]*""' \
-    <<<"$write_proc_block" || true)"
-if grep -qE 'onExited[[:space:]]*:' <<<"$write_proc_block" \
-   && (( writer_busy_clears >= 2 && writer_pending_clears >= 2 )); then
-  ok "failed start: the writer exit fallback releases busy state and pending content"
+    <<<"$writer_settle" || true)"
+if grep -qE 'onRunningChanged[[:space:]]*:' <<<"$write_proc_block" \
+   && grep -qE 'Qt\.callLater\(root\.settleAutostartWrite\)' <<<"$write_proc_block" \
+   && (( writer_busy_clears >= 1 && writer_pending_clears >= 1 )); then
+   ok "failed start: the writer running-false finalizer releases busy state and pending content"
 else
   bad "failed start: the writer exit fallback releases busy state and pending content" \
-      "onExited missing, busy clears=$writer_busy_clears, pending clears=$writer_pending_clears (both need normal and fallback paths)"
+       "running-false finalizer missing, busy clears=$writer_busy_clears, pending clears=$writer_pending_clears"
 fi
 
 printf '\nqml structure: total=%d failed=%d\n' "$run" "$failed"

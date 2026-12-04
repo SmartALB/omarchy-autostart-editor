@@ -78,9 +78,8 @@ trap 'restore_now; exit 129' HUP
 
 run=0; failed=0; skipped=0
 
-# RUN A SUBSET, DELIBERATELY AND VISIBLY. A full run is 138 probes at roughly a
-# minute each, because every probe runs a whole suite twice; verifying the
-# probes added by one task should not cost over two hours.
+# RUN A SUBSET, DELIBERATELY AND VISIBLY. Every probe runs its owning suite
+# twice, so a complete gate can take substantially longer than functional tests.
 #
 # PROBE_ONLY is an extended regular expression matched against the probe NAME.
 # Unset means every probe, which is the only thing a release run may do. A
@@ -119,7 +118,7 @@ probe() {
         return
     fi
 
-    if "$suite" >/dev/null 2>&1; then
+    if run_suite "$suite" >/dev/null 2>&1; then
         fail "$name" "the suite stayed green under mutation -- $suite does not hold this property"
     else
         printf 'ok   %s -- the suite went red\n' "$name"
@@ -133,7 +132,7 @@ probe() {
         return
     fi
     IN_FLIGHT=""; IN_FLIGHT_BACKUP=""
-    if ! "$suite" >/dev/null 2>&1; then
+    if ! run_suite "$suite" >/dev/null 2>&1; then
         fail "$name" "the suite did not recover after $file was restored"
     fi
 }
@@ -143,17 +142,31 @@ QML_SUITE=./test/run-qml-tests.sh
 STRUCT_SUITE=./test/qml-structure.sh
 SHAPE_SUITE=./test/runners-shape.sh
 ARGV_SUITE=./test/write-argv.sh
+INSTALL_SUITE=./test/test-install-recovery.py
+ACCESS_SUITE=./test/test-write-access.py
+RECOVERY_SUITE=./test/test-recovery-integrity.py
+ACTIVATION_SUITE=./test/run-activation-tests.py
+DRAFT_SUITE=./test/run-draft-tests.py
+UI_SUITE=./test/run-ui-tests.sh
+PARSE_SUITE=./test/qml-bindings.py
+run_suite() {
+    local -a args
+    read -r -a args <<<"$1"
+    if [[ "${args[0]}" == *.py ]]; then python3 -B "${args[@]}"
+    else bash "${args[@]}"; fi
+}
 
 # A probe can only mean anything if the suite is green to begin with. Checked
 # once per suite up front, by name, rather than inferred from the first probe.
-for pair in "$SHELL_SUITE" "$QML_SUITE" "$STRUCT_SUITE" "$SHAPE_SUITE" "$ARGV_SUITE"; do
-    if ! "$pair" >/dev/null 2>&1; then
+for pair in "$SHELL_SUITE" "$QML_SUITE" "$STRUCT_SUITE" "$SHAPE_SUITE" "$ARGV_SUITE" \
+            "$INSTALL_SUITE" "$ACCESS_SUITE" "$RECOVERY_SUITE" "$ACTIVATION_SUITE" "$DRAFT_SUITE" "$UI_SUITE" "$PARSE_SUITE"; do
+    if ! run_suite "$pair" >/dev/null 2>&1; then
         printf 'FAIL baseline -- %s is already red before any mutation; nothing below can be trusted\n' "$pair"
         printf '\nmutation probes: total=0 failed=1\n'
         exit 1
     fi
 done
-echo "baseline: all five suites are green"
+echo "baseline: all twelve suites are green"
 
 # --- the bin/ scripts -------------------------------------------------------
 
@@ -232,7 +245,7 @@ probe "manifest: the service kind and entry point cannot come back together" "$S
 # instead of renamed onto it.
 probe "install: an upgrade must not leave a removed file behind" "$SHELL_SUITE" install \
   's|^    if \[\[ -e "$TARGET" \]\]; then$|    if false; then|
-   s|^    mv -- "$STAGE" "$TARGET"$|    mkdir -p "$TARGET"; cp -r -- "$STAGE/." "$TARGET/"|'
+   s|^    move_exact "$STAGE" "$TARGET"$|    mkdir -p "$TARGET"; cp -r -- "$STAGE/." "$TARGET/"; remove_scratch "$STAGE"|'
 
 # And the two halves of the path guard, one probe each. An absence guard that
 # is never handed the input it refuses is a guard nobody has seen work.
@@ -439,10 +452,10 @@ probe "autostart: a command past the cap is refused" "$QML_SUITE" Model.js \
 # The surgery itself. Each of these three changes exactly one line of Model.js
 # and makes a byte-exact assertion red.
 probe "autostart: add appends, it does not prepend" "$QML_SUITE" Model.js \
-  's|^        appended.push(autostartLine(String(operation.command)));$|        appended.unshift(autostartLine(String(operation.command)));|'
+  's|appended.push(autostartLine(String(operation.command), operation.delay))|appended.unshift(autostartLine(String(operation.command), operation.delay))|'
 
 probe "autostart: change replaces the line named and no other" "$QML_SUITE" Model.js \
-  's|^    out\[wanted - 1\] = autostartLine(String(operation.command));$|    out[wanted] = autostartLine(String(operation.command));|'
+  's|out\[wanted - 1\] = autostartLine(String(operation.command), delay, found.launcher)|out[wanted] = autostartLine(String(operation.command), delay, found.launcher)|'
 
 probe "autostart: remove deletes one line, not two" "$QML_SUITE" Model.js \
   's|^        out.splice(wanted - 1, 1);$|        out.splice(wanted - 1, 2);|'
@@ -519,7 +532,7 @@ probe "writer: a file that changed on disk is refused" "$SHELL_SUITE" bin/omarch
 # renamed onto its final one, so that a link left at the final name cannot be
 # written through (see the symlink probes below). The pattern follows.
 probe "writer: the backup is taken before the replacement" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|"$CP" -p -- "$TARGET_FD_PATH" "$BACKUPTMP"|true|'
+  's|"$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$BACKUPTMP"|true|'
 
 # --- THE FILE THE WRITER VALIDATED, HELD OPEN -------------------------------
 #
@@ -533,8 +546,8 @@ probe "writer: the backup is taken before the replacement" "$SHELL_SUITE" bin/om
 probe "writer: the descriptor must be what is read, not the name again" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
   's|TARGET_FD_PATH="/proc/self/fd/$TARGETFD"|TARGET_FD_PATH="$TARGET"|'
 
-probe "writer: the backup must come from the descriptor, not from the name" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|"$CP" -p -- "$TARGET_FD_PATH" "$BACKUPTMP"|"$CP" -p -- "$TARGET" "$BACKUPTMP"|'
+probe "writer: the backup must come from the sealed snapshot" "$RECOVERY_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$BACKUPTMP"|"$CP" --preserve=timestamps -- "$TARGET_FD_PATH" "$BACKUPTMP"|'
 
 # The two halves of the re-check before the rename, one probe each. The inode
 # half is the one an mtime comparison cannot hold: `touch -d` gives a
@@ -574,25 +587,26 @@ probe "backups: every removal must go through the name check" "$SHELL_SUITE" bin
   's|^    is_our_backup "$name" \|\| return 1$|    is_our_backup "$name" \|\| true|'
 
 probe "backups: the count must actually be capped" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|^    (( ${#names\[@\]} > MAX_BACKUPS )) \|\| return 0$|    return 0|'
+  's|^    (( ${#names\[@\]} > keep )) \|\| return 0$|    return 0|'
 
 # Keeping the OLDEST would satisfy a bare count, which is why the cap test
 # asserts which five survive rather than how many.
 probe "backups: the ones kept must be the newest" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@ | "$SORT" -r)@ | "$SORT")@'
+  's@ | "$SORT" -Vr)@ | "$SORT" -V)@'
 
 # A name that does not carry the date is a name the next write overwrites,
 # which is the single-backup behaviour this change removed.
 probe "backups: the name must carry the date" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|base="autostart.lua.$author.$stamp.bak"|base="autostart.lua.$author.fixed.bak"|'
+  's|prefix="autostart.lua.$author.$stamp"|prefix="autostart.lua.$author.fixed"|'
 
 # A second write inside the same second must not silently replace the backup
 # the first one took.
 # The freeness test moved into name_is_free, so this disarms it there -- and
 # it now disarms it for BOTH candidate shapes at once, the bare stamp and the
 # "-<n>" collision suffix, which is what it always meant to do.
-probe "backups: a same-second collision must not overwrite a saved state" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@if name_is_free "$base"; then printf@if true; then printf@'
+probe "backups: a same-second collision must not overwrite a saved state" \
+  "$RECOVERY_SUITE RecoveryTests.test_colliding_backup_name_preserves_both_states" bin/omarchy-autostart-hypr-write \
+  's|"$LN" -P -T -- "$source"|"$LN" -f -P -T -- "$source"|'
 
 # AND A BACKUP THAT COULD NOT BE TAKEN MUST STILL ABORT THE WRITE.
 #
@@ -604,13 +618,15 @@ probe "backups: a same-second collision must not overwrite a saved state" "$SHEL
 # the whole guarantee is the honest shape for a guarantee held twice over.
 probe "backups: a failed backup must still abort the write" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
   's@|| err "write-failed" "could not find a free backup name in $HYPR_DIR; nothing was written"@|| backup_base="x"@
-   s@|| err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"@|| true@'
+   s@|| err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"@|| true@
+   s@|| err "write-failed" "could not publish a non-replacing backup of $TARGET; nothing was written"@|| true@'
 
 # THE SEAM THAT MAKES THE ABORT TESTABLE MUST NOT WIDEN ANYTHING. It is
 # validated by the same pattern the clock's own output passes; without that
 # check it would be a way to name a backup outside our own pattern.
 probe "backups: the stamp seam must accept nothing but a timestamp" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@    \[\[ "$stamp" =~ \^\[0-9\]{8}-\[0-9\]{6}\$ \]\] || return 1@    [[ -n "$stamp" ]] || return 1@'
+  's@    \[\[ "$stamp" =~ \^\[0-9\]{8}-\[0-9\]{6}\$ \]\] || return 1@    [[ -n "$stamp" ]] || return 1@
+   s@    \[\[ -z "$STAMP_OVERRIDE" || "$STAMP_OVERRIDE" =~ \^\[0-9\]{8}-\[0-9\]{6}\$ \]\] \\@    [[ -z "$STAMP_OVERRIDE" || -n "$STAMP_OVERRIDE" ]] \\@'
 
 # --- a symlink pre-positioned at the backup name ----------------------------
 #
@@ -629,7 +645,7 @@ probe "backups: a symlink at a candidate name is not a free name" "$SHELL_SUITE"
 # which is what a link appearing between the check and the copy would then be
 # written through.
 probe "backups: the backup must not be copied straight to its final name" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@    "$MV" -T -f -- "$BACKUPTMP" "$backup_path" \\@    "$CP" -p -- "$TARGET" "$backup_path" \\@'
+  's@    "$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$BACKUPTMP" \\@    "$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$backup_path" \\@'
 
 # -T IS NOT DECORATION. Measured: `mv` onto a symlink pointing at a DIRECTORY
 # moves the file INSIDE that directory and leaves the link standing;
@@ -652,9 +668,9 @@ probe "backups: the staged backup is removed on the way out" "$SHELL_SUITE" bin/
 # is therefore only red when the whole guarantee is disarmed, which is exactly
 # what this does: the name check waved through, and the backup copied straight
 # to the name it chose. Measured -- with either one alone the suite stays green.
-probe "backups: a link at the backup name must never reach the user's own file" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@if name_is_free "$base"; then printf@if true; then printf@
-   s@    mv -T -f -- "$BACKUPTMP" "$backup_path" \\@    cp -p -- "$TARGET" "$backup_path" \\@'
+probe "backups: a link at the backup name must never reach the user's own file" \
+  "$RECOVERY_SUITE RecoveryTests.test_final_backup_publication_never_writes_through_racing_link" bin/omarchy-autostart-hypr-write \
+  's|"$LN" -P -T -- "$source" "$HYPR_DIR/$base"|"$CP" -p -- "$source" "$HYPR_DIR/$base"|'
 
 probe "writer: a symlink is refused" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
   's|^    \[\[ ! -h "$TARGET" \]\] \|\| err "is-a-symlink"|    [[ 1 -eq 1 ]] \|\| err "is-a-symlink"|'
@@ -675,8 +691,8 @@ probe "writer: the replacement is staged beside the destination" "$SHELL_SUITE" 
 # finding, so the pattern follows it: the staged file must get the mode of the
 # file that was VALIDATED, and a probe whose pattern no longer matches proves
 # nothing -- which is exactly how the full gate caught this one.
-probe "writer: the staged file gets the original's permissions" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|"$CHMOD" --reference="$TARGET_FD_PATH" "$STAGEFILE"|true|'
+probe "writer: the staged file gets the original's permissions" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|^    prepare_access "$STAGEFILE"$|    :|'
 
 # --- the panel's one route to the file --------------------------------------
 # The substituted name is a script that does not exist, which is the point:
@@ -698,10 +714,10 @@ probe "panel: the write goes through the writer script, not a second route" "$ST
 # behavioural suite that evaluates the panel's own command expression and then
 # reads a real /proc/<pid>/cmdline.
 probe "panel: the content must not be appended to the argv" "$STRUCT_SUITE" Panel.qml \
-  's|String(Number(section.mtime))\]|String(Number(section.mtime)), result.text]|'
+  's|String(section.sha256)\]|String(section.sha256), result.text]|'
 
 probe "argv: a content argument is readable in /proc" "$ARGV_SUITE" Panel.qml \
-  's|String(Number(section.mtime))\]|String(Number(section.mtime)), result.text]|'
+  's|String(section.sha256)\]|String(section.sha256), result.text]|'
 
 # AND THE SHAPE v1.0.1 ACTUALLY SHIPPED, put back verbatim: run.runnerOut with
 # the content shell-quoted into the command string. `|| run.toolArgv(` leaves
@@ -768,7 +784,7 @@ probe "panel: the change editor hands focus back before it hides the field" "$ST
   '/^    function autostartCloseEditor() {$/,/^    }$/{/forceActiveFocus/d}'
 
 probe "panel: the change editor is closed in exactly one place" "$STRUCT_SUITE" Panel.qml \
-  '/^    function reload() {$/,/^    }$/{s|root.autostartCloseEditor()|root.autostartEditLine = -1|}'
+  '/^    function readHypr() {$/,/^    }$/{s|root.autostartCloseEditor()|root.autostartEditLine = -1|}'
 
 # --- FROM A RUNNING PROGRAM TO AN AUTOSTART COMMAND -------------------------
 #
@@ -969,13 +985,13 @@ probe "publish: the delay seam announces that it entered the window" "$SHELL_SUI
 # The whole point: an intervening version is KEPT, not deleted. This is the
 # defect the old code had, written back in one line.
 probe "publish: an intervening version must never be deleted" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's@       \&\& "$MV" -T -- "$replaced" "$HYPR_DIR/$base"; then@       \&\& "$RM" -f -- "$replaced"; then@'
+  's@base="$(publish_recovery "$replaced" "$author")"@base="$(echo lost)"; "$RM" -f -- "$replaced"@'
 
 # And it must be distinguished from the validated file by BOTH numbers: with
 # the mtime dropped, a replacement that happened to land on the same inode
 # number reads as "the file we validated" and is deleted as redundant.
-probe "publish: the replaced file is identified by inode AND mtime" "$SHELL_SUITE" bin/omarchy-autostart-hypr-write \
-  's|if \[\[ "$got" == "$want_inode $want_mtime" \]\]; then|if [[ "${got%% *}" == "$want_inode" ]]; then|'
+probe "publish: in-place changed versions are not redundant" "$RECOVERY_SUITE" bin/omarchy-autostart-hypr-write \
+  's@^    if \[\[ "$got" == "$want_inode $want_mtime" && "$hash" == "$want_sha256" \\$@    if [[ "${got%% *}" == "$want_inode" \\@'
 
 # A rescued file filed under our own backup author would be prunable, and
 # MAX_BACKUPS could then delete the only copy of a state nobody saved.
@@ -1089,13 +1105,14 @@ probe "backup bound: refusals cannot bypass pruning" "$SHELL_SUITE" bin/omarchy-
   's|^    prune_our_backups.*$|    : # mutated prune|'
 
 probe "installer: required plugin files cannot be skipped" "$SHELL_SUITE" install \
-  's|if \[\[ ! -f "$SOURCE/$item" \]\]; then|if [[ -f "$SOURCE/$item" ]]; then|'
+  's@^        if \[\[ ! -f "$SOURCE/$item" || -L "$SOURCE/$item" \]\]; then$@        if false; then@
+   s@^        \[\[ -f "$STAGE/$item" && ! -L "$STAGE/$item" \]\] \\@        true \\@'
 
 probe "failed start: the reader invalidates its old snapshot" "$STRUCT_SUITE" Panel.qml \
   's|^        root\.hyprSections = \[\]$|        root.hyprSections = root.hyprSections|'
 
 probe "failed start: the writer releases pending content" "$STRUCT_SUITE" Panel.qml \
-  's|^                autostartWriteProc\.pendingContent = ""$|                : // pending content left behind|'
+  '/^    function settleAutostartWrite() {$/,/^    }$/{s|autostartWriteProc.pendingContent = ""|true|}'
 
 # --- THE SENTENCE THAT TELLS THE USER ---------------------------------------
 #
@@ -1103,6 +1120,79 @@ probe "failed start: the writer releases pending content" "$STRUCT_SUITE" Panel.
 # wording is part of the fix rather than decoration on it.
 probe "rescue wording: a preserved file that is never mentioned" "$QML_SUITE" Model.js \
   's|^    if (p === "") return "";|    if (p !== "") return ""; return "";|'
+
+# New integration suites participate in both the baseline and mutations.
+probe "recovery: displaced content must match the validated fingerprint" \
+  "$RECOVERY_SUITE RecoveryTests.test_same_inode_and_restored_mtime_still_rescues_changed_bytes" bin/omarchy-autostart-hypr-write \
+  's@ && "$hash" == "$want_sha256"@@'
+probe "recovery: a signal after exchange must preserve the displaced inode" \
+  "$RECOVERY_SUITE RecoveryTests.test_signal_after_exchange_never_deletes_displaced_version" bin/omarchy-autostart-hypr-write \
+  's|^    PUBLISH_IN_FLIGHT=true$|    PUBLISH_IN_FLIGHT=false|'
+probe "recovery: an externally held inode survives a write after its hash" \
+  "$RECOVERY_SUITE RecoveryTests.test_write_through_preexisting_fd_after_hash_still_survives" bin/omarchy-autostart-hypr-write \
+  '/^        changed=false$/a\        "$RM" -f -- "$replaced"; return 0'
+probe "recovery: detected concurrent restrictions narrow the held candidate" \
+  "$RECOVERY_SUITE RecoveryTests.test_concurrent_access_restriction_is_retained_and_candidate_narrowed" bin/omarchy-autostart-hypr-write \
+  's|if \[\[ "$got_access" != "$want_access" \]\]; then|if false; then|'
+probe "recovery: backup and rescue publication never replaces a collision" \
+  "$RECOVERY_SUITE RecoveryTests.test_colliding_backup_name_preserves_both_states RecoveryTests.test_colliding_rescue_name_preserves_both_versions" bin/omarchy-autostart-hypr-write \
+  's|"$LN" -P -T -- "$source"|"$LN" -f -P -T -- "$source"|'
+probe "history: failed saves reuse the same validated state" \
+  "$RECOVERY_SUITE RecoveryTests.test_failed_saves_keep_distinct_history_without_duplicate_growth" bin/omarchy-autostart-hypr-write \
+  's|if existing_backup="$(matching_backup)"; then|if false; then|'
+probe "history: failure never prunes older distinct states" \
+  "$RECOVERY_SUITE RecoveryTests.test_failed_saves_keep_distinct_history_without_duplicate_growth" bin/omarchy-autostart-hypr-write \
+  '/^    BACKUPTMP=""$/a\    prune_our_backups "$backup_base"'
+probe "history: collision suffix ordering is numeric" \
+  "$RECOVERY_SUITE RecoveryTests.test_collision_suffix_sort_keeps_newer_snapshot RecoveryTests.test_numeric_suffixes_above_nine_and_pruned_names_are_monotonic" bin/omarchy-autostart-hypr-write \
+  's|"$SORT" -Vr|"$SORT" -r|'
+probe "installer: rollback failure keeps the parked previous version" "$INSTALL_SUITE" install \
+  's|if \[\[ -n "$OLD" && ! -e "$OLD/previous" && ! -L "$OLD/previous" \]\]; then|if [[ -n "$OLD" ]]; then|'
+probe "installer: a shared lock covers concurrent operations" "$INSTALL_SUITE" uninstall \
+  's|flock -x "$LOCK_FD"|true|'
+probe "installer: missing-rename success is not a successful publish" "$INSTALL_SUITE" install \
+  '/^move_exact() {$/,/^}$/s|mv -T -n -- "$src" "$dst" \|\| return 1|mv -T -n -- "$src" "$dst" \|\| return 1; return 0|'
+probe "installer: source helper symlinks never reach chmod" "$INSTALL_SUITE" install \
+  's|cp -r "$SOURCE/$item" "$STAGE/"|cp -rL "$SOURCE/$item" "$STAGE/"|
+   s@ || -L "$SOURCE/bin/$item"@@
+   /if \[\[ -n "$(find "$SOURCE\/bin"/,+3d'
+probe "access: the original group is assigned before candidate bytes" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$CHGRP" --reference="$TARGET_FD_PATH" -- "$destination"|true|'
+probe "access: inherited named ACLs are removed" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$SETFACL" --remove-all -- "$destination"|true|'
+probe "access: original ACL is copied" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|"$CP" --attributes-only --preserve=mode -- "$TARGET_FD_PATH" "$destination"|true|'
+probe "access: pre-content metadata verification is not best effort" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  's|\[\[ "$actual" == "$target_access" \]\]|[[ -n "$actual" ]]|'
+probe "activation: repeat presses cannot rearm the next entry" "$ACTIVATION_SUITE" ActivationKeyGuard.qml \
+  's|event.isAutoRepeat \|\| guard.armedKey !== -1|guard.armedKey !== -1|'
+probe "activation: changing the target cancels a held key" "$ACTIVATION_SUITE" ActivationKeyGuard.qml \
+  's|onContextChanged: cancel()|onContextChanged: {}|'
+probe "pointer: release cannot retarget the press-time entry" "$ACTIVATION_SUITE" Panel.qml \
+  's|if (!Model.autostartDraftMatches(root.autostartSection, token, root.hyprReadGeneration)) {|if (false) {|'
+probe "draft: reread invalidates the inline editor centrally" "$DRAFT_SUITE" Panel.qml \
+  '/^    function readHypr() {$/,/^    }$/s|root.autostartCloseEditor()|true|'
+probe "draft: the originating read generation must match" "$DRAFT_SUITE" Model.js \
+  's|draft.generation !== generation \|\| draft.sha256 !== section.sha256|draft.sha256 !== section.sha256|'
+probe "transactions: superseded read results never publish" "$UI_SUITE" Panel.qml \
+  's|hyprProc.actualGeneration === root.hyprReadGeneration|true|'
+probe "transactions: a pre-write read cannot rearm a post-write snapshot" "$UI_SUITE" Panel.qml \
+  's|&& hyprProc.actualWriteEpoch === root.writeEpoch|&& true|
+   s|root.hyprRequestWriteEpoch !== root.writeEpoch|false|'
+probe "qml full file: a duplicate destruction handler prevents release" "$PARSE_SUITE" Panel.qml \
+  '/^    property string errorText: ""$/a\    Component.onDestruction: {}'
+probe "native lifecycle: reader FailedToStart is finalized without exited" "$PARSE_SUITE" Panel.qml \
+  's|Qt.callLater(root.settleHyprRead)|true|'
+probe "native lifecycle: applications FailedToStart clears Pending" "$PARSE_SUITE" Panel.qml \
+  's|Qt.callLater(root.settleAppsRead)|true|'
+probe "native lifecycle: writer FailedToStart clears Busy" "$PARSE_SUITE" Panel.qml \
+  's|Qt.callLater(root.settleAutostartWrite)|true|'
+probe "transactions: new Add drafts survive older completions" "$UI_SUITE" Panel.qml \
+  's|if (changedUi) {|if (false) {|'
+probe "transactions: genuine failed writer start releases pending stdin" "$UI_SUITE" Panel.qml \
+  '/^    function settleAutostartWrite() {$/,/^    }$/s|autostartWriteProc.pendingContent = ""|true|'
+probe "lua bytes: decimal UTF-8 bytes must not become Unicode codepoints" "$QML_SUITE" Model.js \
+  's|out += "%" + ("0" + code.toString(16)).slice(-2);|out += encodeURIComponent(String.fromCharCode(code));|'
 
 printf '\nmutation probes: total=%d failed=%d\n' "$run" "$failed"
 if (( skipped > 0 )); then

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -77,12 +78,14 @@ Panel {
     // the first open), and a panel that read the file at shell start would run
     // four processes on every single QML reload for numbers nobody asked for.
     function open() {
+        root.uiSession += 1
         root.keyboardActive = false
         root.reload()
         root.controller.show()
     }
 
     function close() {
+        root.uiSession += 1
         // The change editor is closed through its own setter, which hands
         // focus back to the key catcher BEFORE the field is hidden -- a
         // TextField hidden by a `visible:` binding clears no focus and fires
@@ -165,23 +168,86 @@ Panel {
     property var hyprSections: []
     property string hyprError: ""
     property int hyprReadGeneration: 0
+    property bool hyprNeedsRefresh: false
+    property int uiSession: 0
+    property int writeEpoch: 0
+    property int hyprRequestWriteEpoch: 0
 
     function readHypr() {
         // Every caller, including keyboard refresh and post-write reads,
         // invalidates drafts BEFORE a new snapshot can replace their rows.
         root.autostartCloseEditor()
+        if ((root.addCommandField && root.addCommandField.activeFocus)
+            || (root.keyboardAddDelayField && root.keyboardAddDelayField.activeFocus)
+            || (root.applicationPicker && (root.applicationPicker.popupOpen || root.applicationPicker.activeFocus))) {
+            if (root.applicationPicker && root.applicationPicker.popupOpen) root.applicationPicker.close()
+            if (keyCatcher) keyCatcher.forceActiveFocus()
+        }
         root.hyprReadGeneration += 1
+        root.hyprRequestWriteEpoch = root.writeEpoch
         root.hyprError = ""
         // A requested reload invalidates the old snapshot immediately. If the
         // helper cannot start or answer, stale rows must not remain writable.
         root.hyprSections = []
         root.counted(0)
+        root.pumpHyprRead()
+    }
+
+    function pumpHyprRead() {
+        if (hyprProc.inFlight || hyprProc.running
+            || root.hyprRequestWriteEpoch !== root.writeEpoch
+            || hyprProc.actualGeneration === root.hyprReadGeneration) return
+        hyprProc.inFlight = true
+        hyprProc.actualGeneration = root.hyprReadGeneration
+        hyprProc.actualWriteEpoch = root.writeEpoch
+        hyprProc.startedSeen = false
+        hyprProc.exitedSeen = false
+        hyprProc.stdoutSeen = false
+        hyprProc.completedStdout = ""
+        hyprProc.completedExitCode = -1
         hyprProc.command = run.tool("omarchy-autostart-hypr", "read")
         hyprProc.running = true
     }
 
+    function settleHyprRead() {
+        if (hyprProc.running || !hyprProc.inFlight) return
+        hyprProc.inFlight = false
+        // Never publish the output OR error of a superseded request.
+        if (hyprProc.actualGeneration === root.hyprReadGeneration
+            && hyprProc.actualWriteEpoch === root.writeEpoch) {
+            if (!hyprProc.startedSeen || !hyprProc.exitedSeen
+                || hyprProc.completedExitCode !== 0 || !hyprProc.stdoutSeen) {
+                root.hyprError = "the Hyprland file reader could not be started or completed"
+            } else {
+                var envelope
+                try { envelope = JSON.parse(hyprProc.completedStdout) }
+                catch (e) { envelope = {ok:false, error:"internal", detail:"the Hyprland file reader gave an unreadable answer"} }
+                if (!envelope.ok) {
+                    root.hyprError = Model.envelopeText(envelope.error, envelope.detail)
+                } else {
+                    root.hyprSections = Model.parseHyprFiles(envelope.files)
+                    root.hyprNeedsRefresh = false
+                    root.counted(Model.hyprProgramCount(root.hyprSections))
+                }
+            }
+        }
+        root.pumpHyprRead()
+    }
+
     Process {
         id: hyprProc
+        property bool inFlight: false
+        property int actualGeneration: -1
+        property int actualWriteEpoch: -1
+        property bool startedSeen: false
+        property bool exitedSeen: false
+        property bool stdoutSeen: false
+        property string completedStdout: ""
+        property int completedExitCode: -1
+        onStarted: startedSeen = true
+        onRunningChanged: {
+            if (!running && inFlight) Qt.callLater(root.settleHyprRead)
+        }
         // The environment, CONSTRUCTED rather than inherited -- see the long
         // comment on Runners.toolEnv. Both lines are needed and neither is
         // sufficient alone: clearEnvironment empties it, environment fills in
@@ -191,38 +257,13 @@ Panel {
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
-                var envelope
-                try { envelope = JSON.parse(String(text || "{}")) }
-                catch (e) {
-                    root.hyprSections = []
-                    root.counted(0)
-                    root.hyprError = "the Hyprland file reader gave an unreadable answer"
-                    return
-                }
-                if (!envelope.ok) {
-                    root.hyprSections = []
-                    root.counted(0)
-                    // Worded, never the bare code -- the same rule the
-                    // configuration envelope follows.
-                    root.hyprError = Model.envelopeText(envelope.error, envelope.detail)
-                    return
-                }
-                root.hyprSections = Model.parseHyprFiles(envelope.files)
-                // The bar tooltip's two numbers, DERIVED IN Model.js. This
-                // loop used to classify the sections here by comparing
-                // section.name, which finding 1 of the task 18 review named
-                // for what it was: a derivation in the one file no suite can
-                // execute, beside two counters in Model.js that already did
-                // the job and were unused.
-                root.counted(Model.hyprProgramCount(root.hyprSections))
+                hyprProc.completedStdout = String(text || "")
+                hyprProc.stdoutSeen = true
             }
         }
         onExited: function(exitCode, exitStatus) {
-            if (exitCode !== 0) {
-                root.hyprSections = []
-                root.counted(0)
-                root.hyprError = "the Hyprland file reader could not be started"
-            }
+            hyprProc.exitedSeen = true
+            hyprProc.completedExitCode = exitCode
         }
     }
 
@@ -245,6 +286,9 @@ Panel {
     // The add field, and the row currently open for a change. -1 is none.
     property string autostartNewCommand: ""
     property string autostartNewDelay: "0"
+    property int addDraftRevision: 0
+    onAutostartNewCommandChanged: root.addDraftRevision += 1
+    onAutostartNewDelayChanged: root.addDraftRevision += 1
     property int autostartEditLine: -1
     property string autostartEditCommand: ""
     property string autostartEditDelay: "0"
@@ -267,7 +311,7 @@ Panel {
     readonly property var autostartSection:
         Model.hyprSectionNamed(root.hyprSections, "autostart.lua")
     readonly property bool autostartWritable:
-        Model.hyprSectionIsWritable(root.autostartSection)
+        !root.hyprNeedsRefresh && Model.hyprSectionIsWritable(root.autostartSection)
 
     // The entries autostart.lua holds right now, as the reader returned them.
     // They are what the already-present warnings are compared against, so
@@ -279,6 +323,10 @@ Panel {
         root.autostartMessage = ""
         root.autostartError = ""
         if (root.autostartBusy) return
+        if (root.hyprNeedsRefresh) {
+            root.autostartError = "Refresh the file before writing again; your new draft has been kept."
+            return
+        }
         var section = root.autostartSection
         if (!Model.hyprSectionIsWritable(section)) {
             root.autostartError = Model.hyprSectionNoteText(section)
@@ -315,6 +363,14 @@ Panel {
         // Nothing here is a command string, so there is nothing for the
         // content to be embedded in.
         autostartWriteProc.pendingContent = result.text
+        autostartWriteProc.inFlight = true
+        autostartWriteProc.startedSeen = false
+        autostartWriteProc.exitedSeen = false
+        autostartWriteProc.stdoutSeen = false
+        autostartWriteProc.completedStdout = ""
+        autostartWriteProc.completedExitCode = -1
+        autostartWriteProc.sentRevision = root.addDraftRevision
+        autostartWriteProc.sentSession = root.uiSession
         autostartWriteProc.command = run.toolArgv(
             "omarchy-autostart-hypr-write",
             ["write",
@@ -414,7 +470,25 @@ Panel {
     }
 
     function autostartRemove(line) {
-        root.autostartWrite(root.autostartOperation("remove", line, undefined))
+        var entry = null
+        for (var i = 0; i < root.keyboardEntries.length; i++) {
+            if (root.keyboardEntries[i].line === line) entry = root.keyboardEntries[i]
+        }
+        root.autostartRemoveCaptured(root.captureRemove(entry))
+    }
+
+    function captureRemove(entry) {
+        return entry ? {generation:root.hyprReadGeneration,
+                        sha256:root.autostartSection ? root.autostartSection.sha256 : "",
+                        line:entry.line, raw:entry.raw} : null
+    }
+
+    function autostartRemoveCaptured(token) {
+        if (!Model.autostartDraftMatches(root.autostartSection, token, root.hyprReadGeneration)) {
+            root.autostartError = "The selected entry changed. Select Remove again after the refresh."
+            return
+        }
+        root.autostartWrite(root.autostartOperation("remove", token.line, undefined))
     }
 
     function autostartChange() {
@@ -451,7 +525,10 @@ Panel {
     // is no bare `autostartEditLine = -1` anywhere else in this file.
     function autostartCloseEditor() {
         root.autostartEditSnapshot = null
-        if (keyCatcher) keyCatcher.forceActiveFocus()
+        if (keyCatcher && ((root.keyboardEditCommandField && root.keyboardEditCommandField.activeFocus)
+                          || (root.keyboardEditDelayField && root.keyboardEditDelayField.activeFocus))) {
+            keyCatcher.forceActiveFocus()
+        }
         root.autostartEditLine = -1
         root.autostartEditCommand = ""
         root.autostartEditDelay = "0"
@@ -479,8 +556,57 @@ Panel {
         root.autostartEditDelay = String(entry.delay || 0)
     }
 
+    function settleAutostartWrite() {
+        if (autostartWriteProc.running || !autostartWriteProc.inFlight) return
+        autostartWriteProc.inFlight = false
+        autostartWriteProc.pendingContent = ""
+        root.autostartBusy = false
+        if (!autostartWriteProc.startedSeen || !autostartWriteProc.exitedSeen
+            || autostartWriteProc.completedExitCode !== 0 || !autostartWriteProc.stdoutSeen) {
+            root.autostartError = "the autostart writer could not be started or completed"
+            return
+        }
+        var envelope
+        try { envelope = JSON.parse(autostartWriteProc.completedStdout) }
+        catch (e) {
+            root.autostartError = "the autostart writer gave an unreadable answer"
+            return
+        }
+        if (!envelope.ok) {
+            root.autostartError = Model.envelopeText(envelope.error, envelope.detail)
+            return
+        }
+        root.autostartMessage = Model.autostartWrittenText(envelope.rescued)
+        root.writeEpoch += 1
+        var changedUi = autostartWriteProc.sentRevision !== root.addDraftRevision
+                     || autostartWriteProc.sentSession !== root.uiSession
+                     || (root.applicationPicker && root.applicationPicker.popupOpen)
+        root.autostartCloseEditor()
+        root.hyprNeedsRefresh = true
+        if (changedUi) {
+            // Do not let an old completion clear a new draft, steal focus or
+            // destroy an independently opened picker by rebuilding its model.
+            root.autostartMessage += " Your new draft is kept; refresh before the next write."
+        } else {
+            root.autostartNewCommand = ""
+            root.autostartNewDelay = "0"
+            root.readHypr()
+        }
+    }
+
     Process {
         id: autostartWriteProc
+        property bool inFlight: false
+        property bool startedSeen: false
+        property bool exitedSeen: false
+        property bool stdoutSeen: false
+        property string completedStdout: ""
+        property int completedExitCode: -1
+        property int sentRevision: -1
+        property int sentSession: -1
+        onRunningChanged: {
+            if (!running && inFlight) Qt.callLater(root.settleAutostartWrite)
+        }
         // The environment, CONSTRUCTED rather than inherited -- see the long
         // comment on Runners.toolEnv. Both lines are needed and neither is
         // sufficient alone: clearEnvironment empties it, environment fills in
@@ -496,6 +622,7 @@ Panel {
         // where a wifi passphrase takes the same route for the same reason.
         stdinEnabled: true
         onStarted: {
+            autostartWriteProc.startedSeen = true
             autostartWriteProc.write(autostartWriteProc.pendingContent)
             autostartWriteProc.pendingContent = ""
             // AND THEN CLOSED, or the writer waits forever: it reads its
@@ -510,43 +637,13 @@ Panel {
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
-                root.autostartBusy = false
-                var envelope
-                try { envelope = JSON.parse(String(text || "{}")) }
-                catch (e) {
-                    root.autostartError = "the autostart writer gave an unreadable answer"
-                    return
-                }
-                if (!envelope.ok) {
-                    root.autostartError = Model.envelopeText(envelope.error, envelope.detail)
-                    return
-                }
-                // The rescue notice, if there is one, is part of THIS
-                // sentence rather than a channel of its own: the write
-                // succeeded, so reporting it through autostartError would tell
-                // the user their change failed when it did not. Empty in the
-                // ordinary case -- see Model.rescuedText.
-                root.autostartMessage = Model.autostartWrittenText(envelope.rescued)
-                root.autostartNewCommand = ""
-                root.autostartNewDelay = "0"
-                if (root.applicationPicker && root.applicationPicker.popupOpen)
-                    root.applicationPicker.close()
-                root.autostartCloseEditor()
-                // Read the file again rather than patching the list in place:
-                // the mtime moved, and every later operation's freshness check
-                // is against the one on disk now.
-                root.readHypr()
+                autostartWriteProc.completedStdout = String(text || "")
+                autostartWriteProc.stdoutSeen = true
             }
         }
         onExited: function(exitCode, exitStatus) {
-            // Scripts report every expected outcome as a JSON envelope with
-            // status 0. A non-zero status therefore means timeout or start
-            // failure, either of which may produce no stream-finished signal.
-            if (exitCode !== 0 && root.autostartBusy) {
-                root.autostartBusy = false
-                autostartWriteProc.pendingContent = ""
-                root.autostartError = "the autostart writer could not be started"
-            }
+            autostartWriteProc.exitedSeen = true
+            autostartWriteProc.completedExitCode = exitCode
         }
     }
 
@@ -591,17 +688,41 @@ Panel {
     // running-programs list, whose .desktop suggestions cannot be derived
     // without this answer.
     function startAppsRead() {
+        if (appsProc.inFlight || appsProc.running) return
         root.errorText = ""
         root.appsPending = true
         root.appsTruncated = false
         root.appsUnparseable = false
         root.appsProblemText = ""
+        appsProc.inFlight = true
+        appsProc.startedSeen = false
+        appsProc.exitedSeen = false
+        appsProc.completedExitCode = -1
         appsProc.command = run.tool("omarchy-autostart-apps")
         appsProc.running = true
     }
 
+    function settleAppsRead() {
+        if (appsProc.running || !appsProc.inFlight) return
+        appsProc.inFlight = false
+        root.appsPending = false
+        if (!appsProc.startedSeen || !appsProc.exitedSeen || appsProc.completedExitCode !== 0) {
+            root.apps = []
+            root.appsUnparseable = true
+            root.reportAppsProblem()
+        }
+    }
+
     Process {
         id: appsProc
+        property bool inFlight: false
+        property bool startedSeen: false
+        property bool exitedSeen: false
+        property int completedExitCode: -1
+        onStarted: startedSeen = true
+        onRunningChanged: {
+            if (!running && inFlight) Qt.callLater(root.settleAppsRead)
+        }
         // The environment, CONSTRUCTED rather than inherited -- see the long
         // comment on Runners.toolEnv. Both lines are needed and neither is
         // sufficient alone: clearEnvironment empties it, environment fills in
@@ -611,7 +732,6 @@ Panel {
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
-                root.appsPending = false
                 try {
                     root.apps = JSON.parse(String(text || "[]"))
                     root.appsUnparseable = false
@@ -648,22 +768,8 @@ Panel {
             }
         }
         onExited: function(exitCode, exitStatus) {
-            // Cleared here as well as in onStreamFinished, because a process
-            // that fails to START emits no stream signal at all -- Qt sends
-            // no finished() for that case. Whichever of the two arrives
-            // first, the panel stops claiming it is still reading.
-            root.appsPending = false
-            // Live for the first time: through run.tool the script's own status
-            // now survives the pipe (see Runners.qml), and 141 -- output past
-            // the cap -- is already turned into 0 there, so a non-zero status
-            // here is a real failure of the script.
-            if (exitCode !== 0) {
-                // A script that failed produced no usable list, which is the
-                // unparseable case -- routed through the same one function so
-                // the three sentences live in one place.
-                root.appsUnparseable = true
-                root.reportAppsProblem()
-            }
+            appsProc.exitedSeen = true
+            appsProc.completedExitCode = exitCode
         }
     }
 
@@ -691,8 +797,8 @@ Panel {
     // without the user having to know how either of them names itself.
 
     // --- layout -----------------------------------------------------------
-    readonly property color fg: Color.popups.text
-    readonly property color warn: Color.urgent
+    readonly property color fg: Commons.Color.popups.text
+    readonly property color warn: Commons.Color.urgent
     readonly property string fontFam: Style.font.family
 
     // How many text fields currently hold focus. PanelKeyCatcher below runs
@@ -722,6 +828,7 @@ Panel {
     property var applicationPicker: null
     property var addCommandField: null
     property var keyboardEditDelayField: null
+    property var keyboardEditCommandField: null
     property var keyboardAddDelayField: null
     readonly property var keyboardEntries: {
         var out = []
@@ -898,6 +1005,12 @@ Panel {
         // would then sit above zero for the rest of the session with the key
         // catcher permanently blocked -- Escape would stop closing the panel.
         root.editorsFocused = Math.max(0, root.editorsFocused + (gained ? 1 : -1))
+    }
+
+    function restorePickerFocus(picker, session) {
+        if (root.opened && root.uiSession === session
+            && root.applicationPicker === picker && !picker.popupOpen
+            && root.editorsFocused === 0) keyCatcher.forceActiveFocus()
     }
 
     // The visible surface. A layer-shell popup card anchored to the bar
@@ -1186,7 +1299,26 @@ Panel {
                                                  })
                                              }
                                             anchors.verticalCenter: parent.verticalCenter
-                                            onClicked: root.autostartRemove(hyprEntryRow.entry.line)
+                                             // The inherited semantic click has no
+                                             // press-time identity. Handle pointers
+                                             // explicitly and leave keyboard to the
+                                             // fresh-activation guard.
+                                             onClicked: {}
+                                             MouseArea {
+                                                 id: removePointer
+                                                 z: 1
+                                                 anchors.fill: parent
+                                                 hoverEnabled: true
+                                                 cursorShape: Qt.PointingHandCursor
+                                                 property var pressedEntry: null
+                                                 onPressed: pressedEntry = root.captureRemove(hyprEntryRow.entry)
+                                                 onCanceled: pressedEntry = null
+                                                 onClicked: {
+                                                     var token = pressedEntry
+                                                     pressedEntry = null
+                                                     root.autostartRemoveCaptured(token)
+                                                 }
+                                             }
                                         }
                                     }
 
@@ -1219,13 +1351,24 @@ Panel {
                                                 keyCatcher.forceActiveFocus()
                                                 event.accepted = true
                                             }
-                                            onVisibleChanged: {
-                                                if (visible
+                                             onVisibleChanged: {
+                                                 if (visible) root.keyboardEditCommandField = editCommandField
+                                                 else if (root.keyboardEditCommandField === editCommandField)
+                                                     root.keyboardEditCommandField = null
+                                                 if (visible
                                                     && root.keyboardFocusEditLine === hyprEntryRow.entry.line) {
                                                     root.keyboardFocusEditLine = -1
-                                                    Qt.callLater(editCommandField.forceActiveFocus)
-                                                }
-                                            }
+                                                     Qt.callLater(function() {
+                                                         if (editCommandField.visible && root.opened
+                                                             && root.autostartEditLine === hyprEntryRow.entry.line)
+                                                             editCommandField.forceActiveFocus()
+                                                     })
+                                                 }
+                                             }
+                                             Component.onDestruction: {
+                                                 if (root.keyboardEditCommandField === editCommandField)
+                                                     root.keyboardEditCommandField = null
+                                             }
                                         }
 
                                         Button {
@@ -1402,9 +1545,18 @@ Panel {
                                             root.autostartFromWindowOpen = false
                                             root.startAppsRead()
                                         }
-                                        onCommandPicked: function(command) {
-                                            root.autostartNewCommand = command
-                                        }
+                                         onCommandPicked: function(command) {
+                                             root.autostartNewCommand = command
+                                         }
+                                         onPopupOpenChanged: {
+                                             if (!popupOpen) {
+                                                 var picker = applicationPicker
+                                                 var session = root.uiSession
+                                                 Qt.callLater(function() {
+                                                     root.restorePickerFocus(picker, session)
+                                                 })
+                                             }
+                                         }
                                         Component.onCompleted: root.applicationPicker = applicationPicker
                                         Component.onDestruction: {
                                             if (root.applicationPicker === applicationPicker)
@@ -1430,7 +1582,7 @@ Panel {
                                         foreground: root.fg
                                         fontFamily: root.fontFam
                                         bordered: true
-                                        enabled: !root.autostartBusy
+                                        enabled: !root.autostartBusy && root.autostartWritable
                                         hasCursor: root.keyboardActive
                                                    && root.keyboardSection === "add"
                                                    && root.keyboardAction === 2

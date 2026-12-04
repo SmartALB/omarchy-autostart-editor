@@ -606,8 +606,16 @@ QtObject {
                   Model.luaStringWhole("\"a\\\"b\""), "a\"b");
             check("luaStringAt: a decimal escape decodes",
                   Model.luaStringWhole("\"\\65\""), "A");
-            check("luaStringAt: a hex escape decodes",
-                  Model.luaStringWhole("\"\\x41\""), "A");
+            check("luaStringAt: version-specific hex escapes are not guessed",
+                  Model.luaStringWhole("\"\\x41\""), null);
+            check("luaStringAt: decimal UTF-8 bytes decode as one character",
+                  Model.luaStringWhole("\"\\195\\164\""), "ä");
+            check("luaStringAt: decimal astral UTF-8 bytes decode losslessly",
+                  Model.luaStringWhole("\"\\240\\159\\152\\128\""), "😀");
+            check("luaStringAt: literal Unicode and escaped bytes can mix",
+                  Model.luaStringWhole("\"ä-\\195\\164-😀\""), "ä-ä-😀");
+            check("luaStringAt: non-UTF-8 bytes are uneditable",
+                  Model.luaStringWhole("\"\\255\""), null);
             check("luaStringAt: an unterminated string is refused",
                   Model.luaStringWhole("\"abc"), null);
             check("luaStringAt: an unknown escape is refused rather than guessed",

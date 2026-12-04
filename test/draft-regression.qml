@@ -16,7 +16,7 @@ QtObject {
         var shifted = 'o.launch_on_start("inserted")\n' + original
         var writes = [], focusLines = [], starts = 0
         var root = {
-            hyprSections: [], hyprReadGeneration: 0, hyprError: "",
+            hyprSections: [], hyprReadGeneration: 0, hyprError: "", writeEpoch:0, hyprRequestWriteEpoch:0,
             autostartEditLine: -1, autostartEditCommand: "", autostartEditDelay: "0",
             autostartEditSnapshot: null, autostartError: "", autostartMessage: "",
             errorText: "", counted: function(n) {},
@@ -25,7 +25,10 @@ QtObject {
         Object.defineProperty(root, "autostartSection", {
             get: function() { return Model.hyprSectionNamed(root.hyprSections, "autostart.lua") }
         })
-        var keyCatcher = {forceActiveFocus: function() { focusLines.push(root.autostartEditLine) }}
+        var keyCatcher = {forceActiveFocus: function() {
+            focusLines.push(root.autostartEditLine)
+            if (root.keyboardEditCommandField) root.keyboardEditCommandField.activeFocus = false
+        }}
         var run = {tool: function() { return ["isolated-reader-stub"] }}
         var hyprProc = {}
         Object.defineProperty(hyprProc, "running", {set: function(value) {
@@ -44,6 +47,8 @@ QtObject {
         function reset() {
             root.autostartCloseEditor()
             root.hyprReadGeneration = 10
+            hyprProc.inFlight = false
+            hyprProc.actualGeneration = -1
             root.hyprSections = section(original, hashA)
             root.autostartError = ""
             writes = []
@@ -51,6 +56,7 @@ QtObject {
         }
         function openDraft() {
             root.autostartEdit(root.autostartSection.entries[1])
+            root.keyboardEditCommandField = {activeFocus:true}
             root.autostartEditCommand = "edited-second"
             root.autostartEditDelay = "5"
         }
@@ -133,7 +139,8 @@ QtObject {
             openDraft()
             root.keyboardText("r")
             check("keyboard refresh route discards draft", root.autostartEditSnapshot === null)
-            check("all three refresh routes started the reader", starts === 3)
+            check("refresh while active coalesces instead of starting another reader",
+                  starts === 2 && root.hyprReadGeneration === 12)
 
             reset()
             openDraft()

@@ -1,7 +1,9 @@
 import QtQuick
 import QtTest
+import "Model.js" as Model
 
 Item {
+    id: root
     width: 320
     height: 200
     property int removals: 0
@@ -11,6 +13,30 @@ Item {
     property int action: 1
     property int rowIndex: 0
     property string command: "first"
+    property int hyprReadGeneration: 1
+    property var autostartSection: null
+    property string autostartError: ""
+    property var pointerWrites: []
+    property bool opened: true
+    property int uiSession: 1
+    property int editorsFocused: 0
+    property var applicationPicker: pickerTrigger
+    readonly property var keyCatcher: catcher
+    property int pickerOpens: 0
+    function autostartWrite(op) { pointerWrites.push(op) }
+    // PANEL_POINTER_FUNCTIONS
+    MouseArea {
+        id: pointerRemove
+        x: 0; y: 120; width: 100; height: 40
+        property var token: null
+        onPressed: token = root.captureRemove(root.autostartSection.entries[0])
+        onCanceled: token = null
+        onClicked: {
+            var captured = token
+            token = null
+            root.autostartRemoveCaptured(captured)
+        }
+    }
 
     PanelKeyCatcher {
         id: catcher
@@ -18,6 +44,12 @@ Item {
         Keys.forwardTo: [guard]
         onActivateRequested: legacyActivations++
         onMoveRequested: function(dx, dy) { moves++ }
+        Item {
+            id: pickerTrigger
+            property bool popupOpen: false
+            Keys.onReturnPressed: pickerOpens++
+        }
+        TextInput { id: unrelatedEditor }
         ActivationKeyGuard {
             id: guard
             blocked: catcher.blocked || busy || !catcher.activeFocus
@@ -49,6 +81,15 @@ Item {
             action = 1
             rowIndex = 0
             command = "first"
+            root.hyprReadGeneration = 1
+            root.autostartSection = {name:"autostart.lua",present:true,truncated:false,
+                sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                entries:[{line:1,raw:'o.launch_on_start("first")',editable:true}]}
+            root.pointerWrites = []
+            root.opened = true
+            root.uiSession = 1
+            root.editorsFocused = 0
+            root.pickerOpens = 0
             catcher.forceActiveFocus()
             tryCompare(catcher, "activeFocus", true)
         }
@@ -148,6 +189,50 @@ Item {
             guard.press(enter)
             compare(enter.accepted, false, "editors retain Enter/Space")
             compare(guard.armedKey, -1)
+        }
+
+        function test_native_pointer_cannot_retarget_after_snapshot_change() {
+            mousePress(pointerRemove, 10, 10, Qt.LeftButton)
+            root.hyprReadGeneration++
+            root.autostartSection = {name:"autostart.lua",present:true,truncated:false,
+                sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                entries:[{line:1,raw:'o.launch_on_start("replacement")',editable:true}]}
+            mouseRelease(pointerRemove, 10, 10, Qt.LeftButton)
+            compare(root.pointerWrites.length, 0)
+            mouseClick(pointerRemove, 10, 10, Qt.LeftButton)
+            compare(root.pointerWrites.length, 1)
+            compare(root.pointerWrites[0].line, 1)
+        }
+
+        function test_native_pointer_raw_entry_change_without_generation_is_refused() {
+            mousePress(pointerRemove, 10, 10, Qt.LeftButton)
+            root.autostartSection = {name:"autostart.lua",present:true,truncated:false,
+                sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                entries:[{line:1,raw:'o.launch_on_start("other")',editable:true}]}
+            mouseRelease(pointerRemove, 10, 10, Qt.LeftButton)
+            compare(root.pointerWrites.length, 0)
+        }
+
+        function test_picker_close_returns_keyboard_to_visible_cursor() {
+            pickerTrigger.forceActiveFocus()
+            compare(catcher.activeFocus, false)
+            root.restorePickerFocus(pickerTrigger, root.uiSession)
+            compare(catcher.activeFocus, true)
+            keyClick(Qt.Key_Down)
+            compare(moves, 1)
+            keyClick(Qt.Key_Return)
+            compare(removals, 1)
+            compare(root.pickerOpens, 0)
+        }
+
+        function test_picker_close_does_not_steal_new_editor_focus() {
+            unrelatedEditor.forceActiveFocus()
+            root.editorsFocused = 1
+            root.restorePickerFocus(pickerTrigger, root.uiSession)
+            compare(unrelatedEditor.activeFocus, true)
+            root.editorsFocused = 0
+            root.restorePickerFocus(pickerTrigger, root.uiSession - 1)
+            compare(unrelatedEditor.activeFocus, true)
         }
     }
 }
