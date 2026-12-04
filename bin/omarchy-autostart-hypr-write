@@ -76,8 +76,9 @@ IFS=$' \t\n'
 # Named here rather than resolved per call so the list is auditable in one
 # place; test/run-tests.sh requires this block to be complete and requires no
 # bare tool name to survive anywhere in this file's code.
-readonly CHMOD=/usr/bin/chmod
+readonly CHGRP=/usr/bin/chgrp
 readonly CP=/usr/bin/cp
+readonly GETFACL=/usr/bin/getfacl
 readonly DATE=/usr/bin/date
 readonly GREP=/usr/bin/grep
 readonly HEAD=/usr/bin/head
@@ -86,6 +87,7 @@ readonly MKTEMP=/usr/bin/mktemp
 readonly MV=/usr/bin/mv
 readonly RM=/usr/bin/rm
 readonly SED=/usr/bin/sed
+readonly SETFACL=/usr/bin/setfacl
 readonly SHA256SUM=/usr/bin/sha256sum
 readonly SLEEP=/usr/bin/sleep
 readonly SORT=/usr/bin/sort
@@ -120,7 +122,7 @@ MAX_BYTES=65536           # the same cap bin/omarchy-autostart-hypr reads with
 # exactly where it is: never overwritten, never pruned. Nothing here reads or
 # writes any name but the pattern below.
 #
-# SECONDS, AND SORTABLE BY NAME. `cp -p` preserves the ORIGINAL's mtime onto
+# SECONDS, AND SORTABLE BY NAME. Copying timestamps preserves the ORIGINAL's mtime onto
 # the backup, so a backup's mtime is the age of the CONTENT it holds and not
 # the moment it was taken -- sorting by mtime would order these wrongly.
 # YYYYMMDD-HHMMSS sorts lexicographically in the same order it sorts
@@ -405,6 +407,35 @@ validate_descriptor() {
         || err "multiply-linked" \
                "$TARGET has $links hard links, so this is not the only name for it; nothing was written"
     return 0
+}
+
+access_metadata() {
+    local path="$1" fields acl
+    fields="$("$STAT" -L -c '%u:%g:%a' -- "$path" 2>/dev/null)" || return 1
+    acl="$(LC_ALL=C "$GETFACL" --access --omit-header --numeric --no-effective -- "$path" 2>/dev/null)" \
+        || return 1
+    [[ -n "$fields" && -n "$acl" ]] || return 1
+    printf '%s\n%s\n' "$fields" "$acl"
+}
+
+# Apply permissions only while the mktemp file is still EMPTY. chmod alone
+# would open up inherited named ACL entries, and a failed best-effort chgrp
+# after copying bytes could expose them before a later verification noticed.
+prepare_access() {
+    local destination="$1" actual
+    "$SETFACL" --remove-all -- "$destination" \
+        || err "write-failed" "could not clear inherited access ACL entries before staging $TARGET; nothing was written"
+    "$CHGRP" --reference="$TARGET_FD_PATH" -- "$destination" \
+        || err "write-failed" "could not preserve the group of $TARGET; nothing was written"
+    # GNU cp's mode attribute includes access ACLs, but a base-ACL source
+    # alone may not remove inherited named entries. Clear those above first.
+    # Do not copy data or timestamps in this operation.
+    "$CP" --attributes-only --preserve=mode -- "$TARGET_FD_PATH" "$destination" \
+        || err "write-failed" "could not preserve the access ACL of $TARGET; nothing was written"
+    actual="$(access_metadata "$destination")" \
+        || err "write-failed" "could not verify staged access permissions for $TARGET; nothing was written"
+    [[ "$actual" == "$target_access" ]] \
+        || err "write-failed" "staged owner, group, mode or access ACL differs from $TARGET; nothing was written"
 }
 
 # Read at most MAX+1 bytes and reject when the extra byte arrived. Checking
@@ -713,6 +744,9 @@ cmd_write() {
     # is a plain file, that it is THE FILE THE NAME REFERS TO, that it is
     # ours, that nobody else can write it, and that this is its only name.
     validate_descriptor "$path_ident" "$TARGET_FD_PATH"
+    local target_access
+    target_access="$(access_metadata "$TARGET_FD_PATH")" \
+        || err "write-failed" "could not inspect the owner, group, mode and access ACL of $TARGET; nothing was written"
 
     # THE FRESHNESS CHECK. This is a file the user also maintains by hand: if
     # either its whole-second mtime or the SHA-256 of this opened descriptor is
@@ -769,20 +803,17 @@ cmd_write() {
     fi
 
     # Stage beside the destination so the publish is an atomic rename, and
-    # give the staged file the ORIGINAL's mode before any content reaches it.
-    # Ownership needs nothing: this runs as the owner and never as root.
+    # give the staged file the ORIGINAL's complete access permissions before
+    # any content reaches it. The owning group and ACL are not implied by mode.
     STAGEFILE="$("$MKTEMP" "$HYPR_DIR/.autostart.lua.XXXXXX")" \
         || err "write-failed" "could not stage a replacement in $HYPR_DIR"
     [[ -n "$STAGEFILE" && -f "$STAGEFILE" ]] \
         || err "write-failed" "could not stage a replacement in $HYPR_DIR"
-    # --reference on the DESCRIPTOR, not on the name: the mode the staged file
-    # inherits has to be the mode of the file that was validated. `chmod
-    # --reference` dereferences, so the /proc path reads the real mode (640 in
-    # the measurement above) and not the 500 of the /proc symlink.
-    "$CHMOD" --reference="$TARGET_FD_PATH" "$STAGEFILE" \
-        || err "write-failed" "could not give the staged file the permissions of $TARGET"
+    prepare_access "$STAGEFILE"
 
-    read_bounded /dev/stdin "$STAGEFILE"
+    # Read the inherited stdin descriptor, not a reopened /dev/stdin path:
+    # on a FIFO, reopening after the sender closed can wait for a new writer.
+    read_bounded - "$STAGEFILE"
 
     # THE GATE. Nothing is renamed into place unless the candidate compiles.
     # A file that does not is left staged and then removed by cleanup, and the
@@ -836,17 +867,16 @@ cmd_write() {
     #          -T is not decoration: with --no-target-directory the link is
     #          replaced and nothing is written through it.
     #
-    # So: `cp -p` into a fresh mktemp name (created O_EXCL, so it cannot be a
-    # link somebody left there), then `mv -T` it onto our name. `cp -p` keeps
-    # giving the backup the ORIGINAL's mtime and mode, and the rename carries
-    # both across -- measured -- so the "a backup's mtime is the age of its
-    # CONTENT" property the pruning comment relies on is unchanged.
+    # Prepare and verify access on the empty O_EXCL mktemp file first, then
+    # copy content/timestamps without changing its group or ACL. Never depend
+    # on cp -p's best-effort ownership preservation after bytes were copied.
     local backup_base backup_path
     backup_base="$(backup_name_for_now)" \
         || err "write-failed" "could not find a free backup name in $HYPR_DIR; nothing was written"
     backup_path="$HYPR_DIR/$backup_base"
     BACKUPTMP="$("$MKTEMP" "$HYPR_DIR/.autostart.lua.bak.XXXXXX")" \
         || err "write-failed" "could not stage a backup of $TARGET in $HYPR_DIR; nothing was written"
+    prepare_access "$BACKUPTMP"
     # AND IT IS READ FROM THE DESCRIPTOR, NOT FROM THE NAME. This is the half
     # of the finding that is provable rather than narrowed: whatever happens to
     # the path in the meantime, these bytes are the bytes that passed the
@@ -855,8 +885,10 @@ cmd_write() {
     # had been unlinked and replaced. A second `cp` from "$TARGET" here would
     # be a second resolution of the name and could copy someone else's file
     # into the user's backup.
-    "$CP" -p -- "$TARGET_FD_PATH" "$BACKUPTMP" \
+    "$CP" --preserve=timestamps -- "$TARGET_FD_PATH" "$BACKUPTMP" \
         || err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"
+    [[ "$(access_metadata "$BACKUPTMP")" == "$target_access" ]] \
+        || err "write-failed" "backup access permissions changed while copying $TARGET; nothing was written"
     "$MV" -T -f -- "$BACKUPTMP" "$backup_path" \
         || err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"
     # Named: the staged backup path no longer exists, so take it out of
@@ -895,6 +927,13 @@ cmd_write() {
 
     # The seam, and nothing but a delay. See PUBLISH_DELAY.
     publish_delay
+    # Fail closed if permissions changed on the held original descriptor, or
+    # if candidate access changed after it was prepared. Inherited ACLs must
+    # never be silently unmasked by publishing only the original mode bits.
+    [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
+        || err "stale" "$TARGET access permissions changed while it was being written; nothing was written"
+    [[ "$(access_metadata "$STAGEFILE")" == "$target_access" ]] \
+        || err "write-failed" "replacement access permissions changed before publication; nothing was written"
 
     # THE PUBLISH, AS AN EXCHANGE RATHER THAN A ONE-WAY RENAME, and this is
     # the answer to the second finding.

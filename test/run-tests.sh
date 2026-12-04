@@ -1715,7 +1715,7 @@ test_the_backup_is_never_written_straight_to_its_final_name() {
     # assertions below, which is where that half is bound. Here it only has to
     # be the STAGED destination.
     assert_eq "symlink backup: the backup is copied to a staged name first" \
-              "$(write_code | grep -cF '"$CP" -p -- "$TARGET_FD_PATH" "$BACKUPTMP"' || true)" "1"
+              "$(write_code | grep -cF '"$CP" --preserve=timestamps -- "$TARGET_FD_PATH" "$BACKUPTMP"' || true)" "1"
     assert_eq "symlink backup: and reaches its final name by a rename that replaces a link" \
               "$(write_code | grep -cF '"$MV" -T -f -- "$BACKUPTMP" "$backup_path"' || true)" "1"
     # The publish is the same class of defect one line further on: $TARGET was
@@ -1900,7 +1900,7 @@ test_the_writer_never_resolves_the_name_twice() {
     assert_eq "descriptor: the destination is opened once and held" \
               "$(write_code | grep -cF 'exec {TARGETFD}<"$TARGET"' || true)" "1"
     assert_eq "descriptor: the backup is copied from that descriptor" \
-              "$(write_code | grep -cF '"$CP" -p -- "$TARGET_FD_PATH" "$BACKUPTMP"' || true)" "1"
+              "$(write_code | grep -cF '"$CP" --preserve=timestamps -- "$TARGET_FD_PATH" "$BACKUPTMP"' || true)" "1"
     # And NOT from the name: the closing quote is part of the pattern, so
     # "$TARGET_FD_PATH" is not what this matches.
     assert_eq "descriptor: and never from the name" \

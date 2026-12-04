@@ -167,6 +167,14 @@ Four things stand between a change and your next login:
    `--expect-sha256` optional only for compatibility with older developer test
    calls; it is not the production panel contract.
 
+The replacement and backup also preserve the original owner, group, mode and
+access ACL. Each empty scratch file has inherited ACL entries removed, its
+original group and access permissions applied, and those values verified
+before any configuration bytes reach it. If the original group cannot be
+assigned (for example, you no longer belong to it), ACL tools fail, or the
+verified permissions differ, the write is refused rather than widening access.
+The backup's original modification time is preserved too.
+
 A change takes effect **at your next login.** The plugin starts nothing and
 reloads nothing.
 
@@ -181,6 +189,9 @@ reloads nothing.
   rather than by trusting its name.
 - **`cmp`** for the reader's byte-exact UTF-8 round-trip check, and **`flock`**
   for serializing the developer install/uninstall scripts.
+- **`getfacl` and `setfacl`** for preserving and checking access ACLs, plus
+  **`chgrp`** for the original owning group. The ACL tools are supplied by
+  Arch's `acl` package, normally already installed as a systemd dependency.
 - **`realpath`**, and it is worth naming on its own because it is
   load-bearing for a refusal rather than a convenience: `install` and
   `uninstall` resolve a path with `realpath -m` and then require the result to
@@ -409,6 +420,7 @@ settle -- every claim that needs a running Hyprland session to confirm.
 python3 -B test/test-install-recovery.py  # isolated rollback/concurrency faults
 python3 -B test/run-activation-tests.py   # Qt Quick keys + shipped Omarchy dispatcher
 python3 -B test/run-draft-tests.py        # actual panel draft/read/save functions, I/O stubbed
+python3 -B test/test-write-access.py      # isolated group/ACL and failure-injection tests
 ./test/mutations.sh        # every test above, checked against its own mutation
 ```
 
