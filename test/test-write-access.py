@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WRITER = ROOT / "bin/omarchy-autostart-hypr-write"
 OLD = b'o.launch_on_start("old-private-command")\n'
 NEW = b'o.launch_on_start("new-private-command")\n'
+CONCURRENT = b'o.launch_on_start("concurrent-restricted-secret")\n'
 
 WRAPPER = r'''
 import json, os, pathlib, subprocess, sys
@@ -22,10 +23,22 @@ tool = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 mode = os.environ.get("TEST_FAULT", "")
 dest = pathlib.Path(args[-1])
+def restrict_original():
+    original = pathlib.Path(os.environ["TEST_ORIGINAL"])
+    original.chmod(0o600)
+    original.write_bytes(b'o.launch_on_start("concurrent-restricted-secret")\n')
+if tool == "sha256sum" and mode == "restrict-before-hash" and str(dest).startswith("/proc/"):
+    restrict_original()
 if tool == "head":
+    if mode == "restrict-during-snapshot" and str(dest).startswith("/proc/"):
+        restrict_original()
     with open(os.environ["TEST_AUDIT"], "a") as out:
         out.write(json.dumps({"tool": tool, "args": args,
-                              "size": os.fstat(1).st_size}) + "\n")
+                              "size": os.fstat(1).st_size,
+                              "mode": os.fstat(1).st_mode & 0o777}) + "\n")
+    if mode == "snapshot-copy-corrupt" and str(dest).startswith("/proc/"):
+        sys.stdout.buffer.write(b'o.launch_on_start("concurrent-restricted-secret")\n')
+        sys.exit(0)
 if tool in ("cp", "chgrp", "setfacl"):
     record = {"tool": tool, "args": args, "size": dest.stat().st_size}
     with open(os.environ["TEST_AUDIT"], "a") as out:
@@ -39,6 +52,9 @@ if tool == "setfacl" and mode == "acl-clear-fail":
 if tool == "cp" and "--attributes-only" in args:
     if mode == "acl-fail": sys.exit(1)
     if mode == "acl-skip": sys.exit(0)
+if tool == "cp" and "--preserve=timestamps" in args and ".bak." in dest.name:
+    if mode == "restrict-during-backup":
+        restrict_original()
 if tool == "getfacl" and mode == "acl-inspection-fail":
     sys.exit(1)
 os.execv("/usr/bin/" + tool, [tool, *args])
@@ -68,9 +84,10 @@ class AccessTests(unittest.TestCase):
         self.target.chmod(0o640)
         self.audit = self.base / "audit.jsonl"
         self.env["TEST_AUDIT"] = str(self.audit)
+        self.env["TEST_ORIGINAL"] = str(self.target)
         self.writer = self.base / "writer"
         source = WRITER.read_text()
-        for tool in ("cp", "chgrp", "getfacl", "setfacl", "head"):
+        for tool in ("cp", "chgrp", "getfacl", "setfacl", "head", "sha256sum"):
             wrapper = self.base / tool
             wrapper.write_text(f"#!{sys.executable}\n" + WRAPPER)
             wrapper.chmod(0o700)
@@ -90,10 +107,12 @@ class AccessTests(unittest.TestCase):
             ["/usr/bin/getfacl", "-acEnp", "--", str(path)], text=True)
         return (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), acl)
 
-    def write(self, fault=""):
+    def write(self, fault="", fingerprint=True):
+        argv = [str(self.writer), "write", "--expect-mtime", str(int(self.target.stat().st_mtime))]
+        if fingerprint:
+            argv += ["--expect-sha256", hashlib.sha256(self.target.read_bytes()).hexdigest()]
         result = subprocess.run(
-            [str(self.writer), "write", "--expect-mtime", str(int(self.target.stat().st_mtime)),
-             "--expect-sha256", hashlib.sha256(self.target.read_bytes()).hexdigest()],
+            argv,
             input=NEW, env={**self.env, "TEST_FAULT": fault},
             capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -132,7 +151,8 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(list(self.hypr.glob("*.bak")), [])
         if before_content and self.audit.exists():
             records = [json.loads(line) for line in self.audit.read_text().splitlines()]
-            self.assertFalse(any(r["tool"] == "head" for r in records),
+            self.assertFalse(any(r["tool"] == "head" and r["args"][-1] == "-"
+                                 for r in records),
                              "candidate bytes were read before permissions were verified")
 
     def test_base_permissions_and_timestamp_preserved(self):
@@ -174,14 +194,17 @@ class AccessTests(unittest.TestCase):
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
         preparations = [r for r in records if r["tool"] in ("chgrp", "setfacl")
                         or "--attributes-only" in r["args"]]
+        preparations = [r for r in preparations if ".snapshot." not in r["args"][-1]]
         self.assertEqual(len(preparations), 6, records)
         self.assertTrue(all(r["size"] == 0 for r in preparations), records)
 
     def test_group_failure_refuses_before_copying_bytes(self):
         self.assert_refused("chgrp-fail")
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
-        self.assertEqual(len(records), 2)
-        self.assertTrue(all(r["size"] == 0 for r in records))
+        preparations = [r for r in records if ".snapshot." not in r["args"][-1]
+                        and r["tool"] != "head"]
+        self.assertEqual(len(preparations), 2)
+        self.assertTrue(all(r["size"] == 0 for r in preparations))
 
     def test_silent_group_skip_is_detected(self):
         self.custom_group()
@@ -210,6 +233,49 @@ class AccessTests(unittest.TestCase):
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
         self.assertEqual(records[-1]["size"], 0)
         self.assertIn(".bak.", records[-1]["args"][-1])
+
+    def assert_no_restricted_bytes_exposed(self):
+        for path in self.hypr.iterdir():
+            if path.is_file() and CONCURRENT in path.read_bytes():
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0,
+                                 f"restricted concurrent bytes exposed in {path}")
+        self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
+
+    def test_concurrent_restriction_at_backup_copy_never_leaks_new_bytes(self):
+        result = self.write("restrict-during-backup")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        self.assertEqual(self.target.read_bytes(), CONCURRENT)
+        backups = list(self.hypr.glob("*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), OLD)
+        self.assert_no_restricted_bytes_exposed()
+
+    def test_concurrent_restriction_during_snapshot_stays_private_and_refuses(self):
+        result = self.write("restrict-during-snapshot")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        records = [json.loads(line) for line in self.audit.read_text().splitlines()]
+        capture = [r for r in records if r["tool"] == "head" and r["args"][-1] != "-"]
+        self.assertEqual(len(capture), 1)
+        self.assertEqual(capture[0]["mode"], 0o600)
+        self.assertEqual(list(self.hypr.glob("*.bak")), [])
+        self.assert_no_restricted_bytes_exposed()
+
+    def test_legacy_call_cannot_mix_old_access_with_new_initial_hash(self):
+        result = self.write("restrict-before-hash", fingerprint=False)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        self.assertEqual(list(self.hypr.glob("*.bak")), [])
+        self.assert_no_restricted_bytes_exposed()
+
+    def test_snapshot_copy_must_match_the_validated_content_hash(self):
+        result = self.write("snapshot-copy-corrupt")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "stale")
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(list(self.hypr.glob("*.bak")), [])
+        self.assert_no_restricted_bytes_exposed()
 
 
 if __name__ == "__main__":

@@ -77,6 +77,7 @@ IFS=$' \t\n'
 # place; test/run-tests.sh requires this block to be complete and requires no
 # bare tool name to survive anywhere in this file's code.
 readonly CHGRP=/usr/bin/chgrp
+readonly CHMOD=/usr/bin/chmod
 readonly CP=/usr/bin/cp
 readonly GETFACL=/usr/bin/getfacl
 readonly DATE=/usr/bin/date
@@ -92,6 +93,7 @@ readonly SHA256SUM=/usr/bin/sha256sum
 readonly SLEEP=/usr/bin/sleep
 readonly SORT=/usr/bin/sort
 readonly STAT=/usr/bin/stat
+readonly TOUCH=/usr/bin/touch
 readonly WC=/usr/bin/wc
 
 HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
@@ -237,6 +239,7 @@ publish_delay() {
 # 4, copied deliberately.
 STAGEFILE=""   # the candidate, staged beside the destination
 BACKUPTMP=""   # the backup, staged beside the destination before it is named
+SNAPSHOTFILE="" # validated original bytes; owner-only and never published
 # THE DESCRIPTOR HELD OPEN ON THE DESTINATION, and the /proc path that reaches
 # it. Not in the trap, deliberately: the two above are FILES left in the user's
 # directory if nobody removes them, and a descriptor is not -- the kernel
@@ -247,6 +250,7 @@ TARGET_FD_PATH=""
 cleanup() {
     [[ -n "${STAGEFILE:-}" ]] && "$RM" -f -- "$STAGEFILE"
     [[ -n "${BACKUPTMP:-}" ]] && "$RM" -f -- "$BACKUPTMP"
+    [[ -n "${SNAPSHOTFILE:-}" ]] && "$RM" -f -- "$SNAPSHOTFILE"
     return 0
 }
 trap cleanup EXIT
@@ -739,6 +743,13 @@ cmd_write() {
     exec {TARGETFD}<"$TARGET" \
         || err "not-a-file" "$TARGET could not be opened for reading"
     TARGET_FD_PATH="/proc/self/fd/$TARGETFD"
+    # Capture change time BEFORE inspecting access metadata or hashing bytes.
+    # A descriptor pins the inode, not its contents or permissions.
+    local target_ctime_ns
+    target_ctime_ns="$(LC_ALL=C "$STAT" -L -c %.9Z "$TARGET_FD_PATH" 2>/dev/null)" \
+        || err "not-a-file" "$TARGET could not be inspected"
+    [[ "$target_ctime_ns" =~ ^[0-9]+\.[0-9]+$ ]] \
+        || err "not-a-file" "implausible change time for $TARGET"
     # The open resolved the name ONE MORE TIME, so everything that matters
     # about what it landed on is asked again HERE, of the descriptor: that it
     # is a plain file, that it is THE FILE THE NAME REFERS TO, that it is
@@ -793,14 +804,42 @@ cmd_write() {
         || err "not-a-file" "implausible modification time for $TARGET"
     [[ "$current" == "$expect_mtime" ]] \
         || err "stale" "$TARGET changed on disk (mtime $current, caller expected $expect_mtime); reopen the panel so it reads the file again"
+    # Also fingerprint legacy callers without --expect-sha256: the private
+    # backup snapshot must match exactly the bytes validated by THIS write.
+    current_sha256="$("$SHA256SUM" "$TARGET_FD_PATH" 2>/dev/null)"
+    current_sha256="${current_sha256%% *}"
+    [[ "$current_sha256" =~ ^[0-9a-f]{64}$ ]] \
+        || err "not-a-file" "$TARGET could not be fingerprinted after it was opened"
     if [[ -n "$expect_sha256" ]]; then
-        current_sha256="$("$SHA256SUM" "$TARGET_FD_PATH" 2>/dev/null)"
-        current_sha256="${current_sha256%% *}"
-        [[ "$current_sha256" =~ ^[0-9a-f]{64}$ ]] \
-            || err "not-a-file" "$TARGET could not be fingerprinted after it was opened"
         [[ "$current_sha256" == "$expect_sha256" ]] \
             || err "stale" "$TARGET changed on disk since the panel read it (content fingerprint differs); reopen the panel so it reads the file again"
     fi
+
+    # Capture once under owner-only access. Never copy mutable original bytes
+    # into a backup that already has the earlier, potentially broader ACL.
+    SNAPSHOTFILE="$("$MKTEMP" "$HYPR_DIR/.autostart.lua.snapshot.XXXXXX")" \
+        || err "write-failed" "could not stage a private snapshot of $TARGET"
+    "$SETFACL" --remove-all -- "$SNAPSHOTFILE" \
+        && "$CHMOD" 600 -- "$SNAPSHOTFILE" \
+        || err "write-failed" "could not secure the private snapshot of $TARGET"
+    local private_acl snapshot_sha256
+    private_acl="$("$GETFACL" --access --omit-header --numeric --no-effective -- "$SNAPSHOTFILE" 2>/dev/null)" \
+        || err "write-failed" "could not inspect the private snapshot permissions"
+    [[ "$("$STAT" -c '%u:%a' -- "$SNAPSHOTFILE")" == "$EUID:600" \
+       && "$private_acl" == $'user::rw-\ngroup::---\nother::---' ]] \
+        || err "write-failed" "private snapshot access is not owner-only"
+    read_bounded "$TARGET_FD_PATH" "$SNAPSHOTFILE"
+    snapshot_sha256="$("$SHA256SUM" "$SNAPSHOTFILE")"
+    snapshot_sha256="${snapshot_sha256%% *}"
+    [[ "$snapshot_sha256" == "$current_sha256" \
+       && "$(LC_ALL=C "$STAT" -L -c %.9Z "$TARGET_FD_PATH")" == "$target_ctime_ns" \
+       && "$(LC_ALL=C "$STAT" -L -c %.9Y "$TARGET_FD_PATH")" == "$target_mtime_ns" \
+       && "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
+        || err "stale" "$TARGET changed while its private snapshot was captured; nothing was written"
+    # Preserve the captured timestamp, not a later reread of the mutable file.
+    LC_ALL=C "$TOUCH" -m -d "@$target_mtime_ns" -- "$SNAPSHOTFILE" \
+        && "$CHMOD" 400 -- "$SNAPSHOTFILE" \
+        || err "write-failed" "could not seal the private snapshot of $TARGET"
 
     # Stage beside the destination so the publish is an atomic rename, and
     # give the staged file the ORIGINAL's complete access permissions before
@@ -877,15 +916,9 @@ cmd_write() {
     BACKUPTMP="$("$MKTEMP" "$HYPR_DIR/.autostart.lua.bak.XXXXXX")" \
         || err "write-failed" "could not stage a backup of $TARGET in $HYPR_DIR; nothing was written"
     prepare_access "$BACKUPTMP"
-    # AND IT IS READ FROM THE DESCRIPTOR, NOT FROM THE NAME. This is the half
-    # of the finding that is provable rather than narrowed: whatever happens to
-    # the path in the meantime, these bytes are the bytes that passed the
-    # freshness check -- measured above, `cp -p` through /proc/self/fd/N
-    # returned the original content, mtime and mode after the file at the path
-    # had been unlinked and replaced. A second `cp` from "$TARGET" here would
-    # be a second resolution of the name and could copy someone else's file
-    # into the user's backup.
-    "$CP" --preserve=timestamps -- "$TARGET_FD_PATH" "$BACKUPTMP" \
+    # Only the sealed, validated private snapshot supplies backup data. The
+    # original descriptor may now contain new private bytes under a new ACL.
+    "$CP" --preserve=timestamps -- "$SNAPSHOTFILE" "$BACKUPTMP" \
         || err "write-failed" "could not back $TARGET up to $backup_path; nothing was written"
     [[ "$(access_metadata "$BACKUPTMP")" == "$target_access" ]] \
         || err "write-failed" "backup access permissions changed while copying $TARGET; nothing was written"

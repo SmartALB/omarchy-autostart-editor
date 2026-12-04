@@ -167,8 +167,16 @@ Four things stand between a change and your next login:
    `--expect-sha256` optional only for compatibility with older developer test
    calls; it is not the production panel contract.
 
-The replacement and backup also preserve the original owner, group, mode and
-access ACL. Each empty scratch file has inherited ACL entries removed, its
+The replacement and published backup also preserve the original owner, group,
+mode and access ACL. Original bytes are first captured in an owner-only private
+snapshot, checked against the validated fingerprint, access metadata and
+nanosecond change/modification times, then sealed read-only. Backup content is
+copied only from this snapshot, never by rereading the mutable original inode.
+A concurrent restriction plus private edit during capture is refused without
+publishing those bytes; a later edit cannot enter the already captured backup.
+The private snapshot is removed on exit.
+
+Each empty publishable scratch file has inherited ACL entries removed, its
 original group and access permissions applied, and those values verified
 before any configuration bytes reach it. If the original group cannot be
 assigned (for example, you no longer belong to it), ACL tools fail, or the
@@ -202,7 +210,7 @@ reloads nothing.
   file name -- and needs no external command for it.)
 - **`bash`, `timeout`, and the usual coreutils** -- `awk`, `chmod`, `cp`,
    `date`, `env`, `find`, `grep`, `head`, `mktemp`, `mv`, `rm`, `sed`, `sleep`,
-   `sha256sum`, `sort`, `stat`, `tr`, `wc`. All present on any Omarchy install; none of them
+    `sha256sum`, `sort`, `stat`, `touch`, `tr`, `wc`. All present on any Omarchy install; none of them
   is optional and none is fetched. Every one of them is invoked by an
   **absolute path** from a block at the top of each script, and each script
   runs with `PATH` set to nothing, so none of these is resolved through the
