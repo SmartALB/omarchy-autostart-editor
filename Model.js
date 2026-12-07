@@ -221,33 +221,72 @@ function versionText() {
     return v === "" ? "" : "v" + v;
 }
 
-// Remove the field codes of the desktop entry specification. %% is an escaped
-// percent sign and becomes one; codes we do not know are left alone rather
-// than guessed at, because a wrong guess produces a command that fails at
-// login with no one watching.
-//
-// This does not track quoting, so a field code inside a quoted argument is
-// stripped too (the freedesktop specification explicitly leaves that case
-// undefined) and the whitespace collapse below can turn a double space
-// inside a quoted argument into a single one. Accepted: the collapse is what
-// cleans up the gap a removed code leaves behind, and a deliberate double
-// space inside a quoted Exec= argument is essentially unheard of.
+// Historical API name; now parse Desktop Entry arguments and serialize each
+// as a literal shell word. No raw Exec syntax reaches the login shell.
+// Invalid/undefined quoting and unresolved field codes fail closed.
 function stripFieldCodes(exec) {
-    var known = Object.create(null);
-    known["f"] = 1; known["F"] = 1; known["u"] = 1; known["U"] = 1;
-    known["d"] = 1; known["D"] = 1; known["n"] = 1; known["N"] = 1;
-    known["i"] = 1; known["c"] = 1; known["k"] = 1; known["v"] = 1; known["m"] = 1;
-    var out = "", i = 0;
-    while (i < exec.length) {
-        if (exec.charAt(i) === "%" && i + 1 < exec.length) {
-            var next = exec.charAt(i + 1);
-            if (next === "%") { out += "%"; i += 2; continue; }
-            if (known[next])  { i += 2; continue; }
+    var argv = desktopExecArgv(exec);
+    if (!argv) return "";
+    var out = [];
+    for (var i = 0; i < argv.length; i++) out.push(shellQuote(argv[i]));
+    return out.join(" ");
+}
+
+// Raw Desktop Entry string escaping, then Exec grammar, never shell grammar.
+// Context-dependent field codes and undefined/partial quoting fail closed.
+function desktopExecArgv(raw) {
+    raw = String(raw || "");
+    if (!raw || raw.length > 65536 || /[\x00-\x08\x0b-\x1f\x7f]/.test(raw)) return null;
+    var text = "", escapes = {"s":" ", "n":"\n", "t":"\t", "r":"\r", "\\":"\\"};
+    var i, c;
+    for (i = 0; i < raw.length; i++) {
+        c = raw.charAt(i);
+        if (c === "\\") {
+            if (++i >= raw.length || escapes[raw.charAt(i)] === undefined) return null;
+            c = escapes[raw.charAt(i)];
         }
-        out += exec.charAt(i);
-        i += 1;
+        text += c;
     }
-    return out.replace(/\s+/g, " ").replace(/^ | $/g, "");
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(text)) return null;
+    var argv = [], files = 0;
+    i = 0;
+    while (i < text.length) {
+        while (/[ \t]/.test(text.charAt(i)) && i < text.length) i++;
+        if (i === text.length) break;
+        var quoted = text.charAt(i) === '"', value = "", closed = !quoted;
+        if (quoted) i++;
+        while (i < text.length) {
+            c = text.charAt(i++);
+            if (quoted && c === '"') { closed = true; break; }
+            if (!quoted && /[ \t]/.test(c)) break;
+            if (quoted && c === "\\") {
+                if (i === text.length || '"`$\\'.indexOf(text.charAt(i)) === -1) return null;
+                value += text.charAt(i++);
+            } else {
+                if ((quoted && (c === "$" || c === "`"))
+                    || (!quoted && "\"'\\`$><~|&;*?#()".indexOf(c) !== -1)) return null;
+                value += c;
+            }
+        }
+        if (!closed || (quoted && i < text.length && !/[ \t]/.test(text.charAt(i)))) return null;
+        // Only standalone file/deprecated fields are removed. We cannot
+        // reconstruct %c/%k/%i from the current reader's limited metadata.
+        if (/^%[fFuU]$/.test(value) && !quoted) {
+            if (++files > 1 || argv.length === 0) return null;
+            continue;
+        }
+        if (/^%[dDnNvm]$/.test(value) && !quoted && argv.length > 0) continue;
+        var literal = "";
+        for (var j = 0; j < value.length; j++) {
+            if (value.charAt(j) === "%") {
+                if (value.charAt(++j) !== "%") return null;
+                literal += "%";
+            } else literal += value.charAt(j);
+        }
+        if (argv.length === 0 && (!literal || literal.indexOf("=") !== -1)) return null;
+        argv.push(literal);
+    }
+    return argv.length ? argv : null;
 }
 
 // The command line an installed application declares, cleaned of the desktop
@@ -1297,17 +1336,60 @@ var UNSTABLE_PREFIXES = ["/tmp/", "/run/", "/proc/", "/dev/shm/"];
 // drift apart.
 function commandProgram(command) {
     var text = String(command === undefined || command === null ? "" : command);
-    var first = text.replace(/^[ \t]+/, "").split(/[ \t]/)[0] || "";
+    var first = commandFirstArgument(text);
     var parts = first.split("/");
     return parts[parts.length - 1];
 }
 
-// Whitespace-collapsed, for comparing two command lines that mean the same
-// thing written with different spacing. Never used to WRITE a command: what
-// goes into the file is what the user confirmed, byte for byte.
+// Lex only the first literal token for matching/warnings, never evaluate it.
+// In particular this decodes the canonical shellQuote format used above.
+function commandFirstArgument(command) {
+    var text = String(command || "").replace(/^[ \t]+/, "");
+    var out = "", quote = "";
+    for (var i = 0; i < text.length; i++) {
+        var c = text.charAt(i);
+        if (c === "'" && quote !== '"') { quote = quote ? "" : "'"; continue; }
+        if (c === '"' && quote !== "'") { quote = quote ? "" : '"'; continue; }
+        if (c === "\\" && quote !== "'" && i + 1 < text.length) { out += text.charAt(++i); continue; }
+        if (!quote && /[ \t]/.test(c)) break;
+        out += c;
+    }
+    return out;
+}
+
+// Compare literal argv forms without evaluating shell syntax. Expansions,
+// operators and unsupported constructs fall back conservatively to raw text.
+// Never used to WRITE commands; confirmed manual input remains unchanged.
 function commandNormalized(command) {
-    return String(command === undefined || command === null ? "" : command)
-           .replace(/[ \t]+/g, " ").replace(/^ | $/g, "");
+    var text = String(command === undefined || command === null ? "" : command);
+    var argv = [], word = "", quote = "", started = false;
+    for (var i = 0; i < text.length; i++) {
+        var c = text.charAt(i);
+        if (c === "'" && quote !== '"') { quote = quote ? "" : "'"; started = true; continue; }
+        if (c === '"' && quote !== "'") { quote = quote ? "" : '"'; started = true; continue; }
+        if (c === "\\" && quote !== "'") {
+            if (quote === '"' && i + 1 < text.length && '$`"\\\n'.indexOf(text.charAt(i + 1)) === -1) {
+                word += "\\";
+                started = true;
+                continue;
+            }
+            if (++i === text.length) return text;
+            word += text.charAt(i); started = true; continue;
+        }
+        if (!quote && /[ \t]/.test(c)) {
+            if (started) { argv.push(word); word = ""; started = false; }
+            continue;
+        }
+        // Never equate shell operators/expansions to literal argv.
+        if (quote !== "'" && /[$`;&|<>()*?\n\r]/.test(c)) return text;
+        if (!quote && "~#[]{}".indexOf(c) !== -1) return text;
+        word += c; started = true;
+    }
+    if (quote) return text;
+    if (started) argv.push(word);
+    var out = [];
+    for (var j = 0; j < argv.length; j++) out.push(shellQuote(argv[j]));
+    return out.join(" ");
 }
 
 // Does this command start from a path that will not exist at the next boot?
@@ -1322,8 +1404,8 @@ function commandNormalized(command) {
 // catches an AppImage mounted somewhere other than /tmp, which is what
 // $TMPDIR being set does.
 function commandIsUnstablePath(command) {
-    var text = commandNormalized(command);
-    var first = text.split(" ")[0] || "";
+    var text = String(command || "");
+    var first = commandFirstArgument(command);
     for (var i = 0; i < UNSTABLE_PREFIXES.length; i++) {
         if (first.indexOf(UNSTABLE_PREFIXES[i]) === 0) return true;
     }
@@ -1519,8 +1601,9 @@ function autostartCandidatesForWindow(window, apps, entries) {
     var out = [];
     for (i = 0; i < ordered.length && out.length < MAX_CANDIDATES; i++) {
         var candidate = ordered[i];
-        if (seen[candidate.command]) continue;
-        seen[candidate.command] = true;
+        var normalized = commandNormalized(candidate.command);
+        if (seen[normalized]) continue;
+        seen[normalized] = true;
         var warnings = candidateWarningsFor(candidate.command, entries);
         out.push({ command: candidate.command, source: candidate.source,
                    name: candidate.name,

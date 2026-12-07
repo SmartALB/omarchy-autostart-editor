@@ -76,7 +76,7 @@ if tool=="ln":
         os.write(fd,b"other-writer-unique-recovery\n")
         os.close(fd)
         marker.write_text(str(destination))
-os.execv("/usr/bin/"+tool,[tool,*args])
+os.execv(os.environ["RECOVERY_REAL_MV"] if tool == "mv" else "/usr/bin/"+tool,[tool,*args])
 '''
 
 
@@ -88,12 +88,13 @@ class RecoveryTests(access.AccessTests):
             wrapper = self.base / (tool + "-recovery")
             wrapper.write_text(f"#!{sys.executable}\n" + WRAPPER)
             wrapper.chmod(0o700)
-            old_path = self.base / "sha256sum" if tool == "sha256sum" else Path("/usr/bin") / tool
+            old_path = self.base / tool if tool in ("sha256sum", "mv") else Path("/usr/bin") / tool
             text = text.replace(f"readonly {tool.upper()}={old_path}",
                                 f"readonly {tool.upper()}={wrapper}")
         self.writer.write_text(text)
         self.env["RECOVERY_MARKER"] = str(self.base / "collision")
         self.env["RECOVERY_REAL_SHA"] = str(self.base / "sha256sum")
+        self.env["RECOVERY_REAL_MV"] = str(self.base / "mv")
         self.env["RECOVERY_PHASE"] = str(self.base / "post-exchange")
         for kind in ("REQUEST", "ACK"):
             path = self.base / kind.lower()

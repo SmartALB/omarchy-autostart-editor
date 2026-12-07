@@ -6,7 +6,8 @@ for suite in run-tests.sh run-qml-tests.sh qml-structure.sh runners-shape.sh wri
     bash "test/$suite"
 done
 for suite in qml-bindings.py test-install-recovery.py test-write-access.py test-recovery-integrity.py \
-             run-activation-tests.py run-draft-tests.py; do
+             run-activation-tests.py run-draft-tests.py test-clipboard.py test-native-paste.py test-mutation-output.py \
+             test-desktop-exec.py; do
     python3 -B "test/$suite"
 done
 bash test/run-ui-tests.sh

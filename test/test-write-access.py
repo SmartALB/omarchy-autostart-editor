@@ -71,6 +71,15 @@ if tool == "chgrp":
     if mode == "backup-group-fail" and ".bak." in dest.name: sys.exit(1)
 if tool == "setfacl" and mode == "acl-clear-fail":
     sys.exit(1)
+if tool == "setfacl" and mode == "candidate-acl-fail" and dest.name.startswith("candidate."):
+    sys.exit(1)
+if tool == "mv" and "--exchange" in args and mode in ("audit-exchange", "restrict-at-exchange"):
+    if mode == "restrict-at-exchange":
+        pathlib.Path(os.environ["TEST_ORIGINAL"]).chmod(0o600)
+    code = subprocess.call(["/usr/bin/mv", *args], close_fds=False)
+    if code == 0:
+        candidate_audit(dest, "immediate-after-exchange")
+    sys.exit(code)
 if tool == "cp" and "--attributes-only" in args:
     if mode == "backup-acl-skip" and ".bak." in dest.name:
         sys.exit(0)
@@ -121,7 +130,7 @@ class AccessTests(unittest.TestCase):
         self.env["TEST_ORIGINAL"] = str(self.target)
         self.writer = self.base / "writer"
         source = WRITER.read_text()
-        for tool in ("cp", "chgrp", "getfacl", "setfacl", "head", "sha256sum"):
+        for tool in ("cp", "chgrp", "getfacl", "setfacl", "head", "sha256sum", "mv"):
             wrapper = self.base / tool
             wrapper.write_text(f"#!{sys.executable}\n" + WRAPPER)
             wrapper.chmod(0o700)
@@ -168,7 +177,11 @@ class AccessTests(unittest.TestCase):
         result = self.write()
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.target.read_bytes(), NEW)
-        self.assertEqual(self.metadata(self.target), before)
+        published = self.metadata(self.target)
+        self.assertEqual(published[0], before[0])
+        self.assertEqual(published[2], 0o600)
+        self.assertEqual(published[3].strip(), "user::rw-\ngroup::---\nother::---")
+        self.assertEqual(result["access"], "owner-only")
         backup = Path(result["backup"])
         self.assertEqual(backup.read_bytes(), OLD)
         self.assertEqual(self.metadata(backup), before)
@@ -189,17 +202,17 @@ class AccessTests(unittest.TestCase):
                                  for r in records),
                              "candidate bytes were read before permissions were verified")
 
-    def test_base_permissions_and_timestamp_preserved(self):
+    def test_backup_permissions_and_timestamp_preserved(self):
         before = self.metadata(self.target)
         mtime = self.target.stat().st_mtime_ns
         backup = self.assert_success(before)
         self.assertEqual(backup.stat().st_mtime_ns, mtime)
 
-    def test_custom_group_preserved_in_replacement_and_backup(self):
+    def test_custom_backup_group_preserved_and_replacement_private(self):
         self.custom_group()
         self.assert_success(self.metadata(self.target))
 
-    def test_named_user_denial_and_group_acl_preserved(self):
+    def test_backup_named_user_denial_and_group_acl_preserved(self):
         self.acl(self.target, "-m", "u:65534:---,g:65534:r--,m::r--")
         self.assert_success(self.metadata(self.target))
 
@@ -207,12 +220,12 @@ class AccessTests(unittest.TestCase):
         self.inherited_acl()
         self.assert_success(self.metadata(self.target))
 
-    def test_source_acl_replaces_different_inherited_acl(self):
+    def test_source_acl_replaces_different_backup_inherited_acl(self):
         self.inherited_acl()
         self.acl(self.target, "-m", "u:65534:---,g:65534:r--,m::r--")
         self.assert_success(self.metadata(self.target))
 
-    def test_setgid_directory_does_not_change_source_group(self):
+    def test_setgid_directory_does_not_change_backup_source_group(self):
         groups = [gid for gid in os.getgroups() if gid != os.getgid()]
         if not groups:
             self.skipTest("supplementary group required for setgid-directory coverage")
@@ -327,8 +340,9 @@ class AccessTests(unittest.TestCase):
             if event["phase"] in ("before-input", "after-input", "before-final-acl"):
                 self.assertEqual(event["mode"], 0o600, event)
                 self.assertEqual(event["acl"].strip(), "user::rw-\ngroup::---\nother::---", event)
-            self.assertEqual(event["parent_mode"], 0o700, event)
-            self.assertEqual(event["parent_acl"].strip(), "user::rwx\ngroup::---\nother::---", event)
+            if event["phase"] != "immediate-after-exchange":
+                self.assertEqual(event["parent_mode"], 0o700, event)
+                self.assertEqual(event["parent_acl"].strip(), "user::rwx\ngroup::---\nother::---", event)
         return events
 
     def test_candidate_remains_private_when_original_restricted_at_input(self):
@@ -385,27 +399,39 @@ class AccessTests(unittest.TestCase):
                 process.kill()
                 process.communicate()
 
-    def test_final_acl_preparation_is_confined_and_restriction_refuses(self):
+    def test_publication_is_private_before_recovery_after_last_instant_restriction(self):
         self.inherited_acl()
         self.acl(self.target, "-m", "u:65534:r--,m::r--")
-        result = self.write("restrict-during-candidate-acl")
-        self.assertFalse(result["ok"], result)
-        self.assertEqual(result["error"], "stale")
+        result = self.write("restrict-at-exchange")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["rescued"], result)
         events = self.assert_candidate_audits(
             [json.loads(line) for line in self.audit.read_text().splitlines()])
-        final = next(r for r in events if r["phase"] == "after-final-acl")
-        self.assertNotEqual(final["mode"] & 0o077, 0)
+        final = next(r for r in events if r["phase"] == "immediate-after-exchange")
+        self.assertEqual(final["mode"], 0o600)
+        self.assertEqual(final["acl"].strip(), "user::rw-\ngroup::---\nother::---")
         self.assertEqual(final["bytes"].encode(), NEW)
-        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(self.target.read_bytes(), NEW)
         self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
 
-    def test_candidate_acl_failure_removes_populated_private_directory(self):
+    def test_candidate_acl_setup_failure_removes_private_directory(self):
         result = self.write("candidate-acl-fail")
         self.assertFalse(result["ok"], result)
         self.assertEqual(self.target.read_bytes(), OLD)
         self.assertEqual(list(self.hypr.glob(".autostart.lua.*")), [])
-        self.assert_candidate_audits(
-            [json.loads(line) for line in self.audit.read_text().splitlines()])
+        records = [json.loads(line) for line in self.audit.read_text().splitlines()]
+        self.assertFalse(any(r["tool"] == "head" and r["args"][-1] == "-" for r in records))
+
+    def test_ordinary_publication_never_restores_broad_acl(self):
+        self.acl(self.target, "-m", "u:65534:r--,m::r--")
+        result = self.write("audit-exchange")
+        self.assertTrue(result["ok"], result)
+        records = [json.loads(line) for line in self.audit.read_text().splitlines()]
+        event = next(r for r in records if r["tool"] == "candidate-audit"
+                     and r["phase"] == "immediate-after-exchange")
+        self.assertEqual(event["mode"], 0o600)
+        self.assertEqual(event["acl"].strip(), "user::rw-\ngroup::---\nother::---")
+        self.assertEqual(self.metadata(self.target)[2], 0o600)
 
 
 if __name__ == "__main__":

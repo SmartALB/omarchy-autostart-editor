@@ -149,6 +149,10 @@ ACTIVATION_SUITE=./test/run-activation-tests.py
 DRAFT_SUITE=./test/run-draft-tests.py
 UI_SUITE=./test/run-ui-tests.sh
 PARSE_SUITE=./test/qml-bindings.py
+CLIPBOARD_SUITE=./test/test-clipboard.py
+PASTE_SUITE=./test/test-native-paste.py
+OUTPUT_SUITE=./test/test-mutation-output.py
+EXEC_SUITE=./test/test-desktop-exec.py
 run_suite() {
     local -a args
     read -r -a args <<<"$1"
@@ -159,14 +163,15 @@ run_suite() {
 # A probe can only mean anything if the suite is green to begin with. Checked
 # once per suite up front, by name, rather than inferred from the first probe.
 for pair in "$SHELL_SUITE" "$QML_SUITE" "$STRUCT_SUITE" "$SHAPE_SUITE" "$ARGV_SUITE" \
-            "$INSTALL_SUITE" "$ACCESS_SUITE" "$RECOVERY_SUITE" "$ACTIVATION_SUITE" "$DRAFT_SUITE" "$UI_SUITE" "$PARSE_SUITE"; do
+            "$INSTALL_SUITE" "$ACCESS_SUITE" "$RECOVERY_SUITE" "$ACTIVATION_SUITE" "$DRAFT_SUITE" "$UI_SUITE" "$PARSE_SUITE" \
+            "$CLIPBOARD_SUITE" "$PASTE_SUITE" "$OUTPUT_SUITE" "$EXEC_SUITE"; do
     if ! run_suite "$pair" >/dev/null 2>&1; then
         printf 'FAIL baseline -- %s is already red before any mutation; nothing below can be trusted\n' "$pair"
         printf '\nmutation probes: total=0 failed=1\n'
         exit 1
     fi
 done
-echo "baseline: all twelve suites are green"
+echo "baseline: all sixteen suites are green"
 
 # --- the bin/ scripts -------------------------------------------------------
 
@@ -691,8 +696,8 @@ probe "writer: the replacement is staged beside the destination" "$SHELL_SUITE" 
 # finding, so the pattern follows it: the staged file must get the mode of the
 # file that was VALIDATED, and a probe whose pattern no longer matches proves
 # nothing -- which is exactly how the full gate caught this one.
-probe "writer: the staged file gets the original's permissions" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
-  's|^    prepare_access "$STAGEFILE"$|    :|'
+probe "writer: publication never restores the old broad permissions" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+  '/^    CANDIDATE_IDENT=/i\    prepare_access "$STAGEFILE"'
 
 # --- the panel's one route to the file --------------------------------------
 # The substituted name is a script that does not exist, which is the point:
@@ -836,7 +841,7 @@ probe "candidates: the running command line is offered last" "$QML_SUITE" Model.
 # Two assertions naming the inputs that really do produce a duplicate command
 # were added to test/harness.qml; this now turns them red.
 probe "candidates: one command is offered once" "$QML_SUITE" Model.js \
-  's|        if (seen\[candidate.command\]) continue;|        if (false) continue;|'
+  's|        if (seen\[normalized\]) continue;|        if (false) continue;|'
 
 probe "candidates: an exact duplicate is told apart from the same program" "$QML_SUITE" Model.js \
   's|    if (exact) out.push("already-present");|    if (false) out.push("already-present");|'
@@ -1096,7 +1101,7 @@ probe "no-op: unchanged edits are marked unchanged" "$QML_SUITE" Model.js \
   's|return { ok: true, changed: false, text: source };|return { ok: true, changed: true, text: source };|'
 
 probe "picker: the application list stays searchable and virtualized" "$STRUCT_SUITE" ApplicationPicker.qml \
-  's|^SearchableDropdown {$|Item {|'
+  's|^SafeSearchDropdown {$|Item {|'
 
 probe "keyboard: movement requests stay connected" "$STRUCT_SUITE" Panel.qml \
   's|onMoveRequested: function(dx, dy)|onMovementRequestRemoved: function(dx, dy)|'
@@ -1131,9 +1136,9 @@ probe "recovery: a signal after exchange must preserve the displaced inode" \
 probe "recovery: an externally held inode survives a write after its hash" \
   "$RECOVERY_SUITE RecoveryTests.test_write_through_preexisting_fd_after_hash_still_survives" bin/omarchy-autostart-hypr-write \
   '/^        changed=false$/a\        "$RM" -f -- "$replaced"; return 0'
-probe "recovery: detected concurrent restrictions narrow the held candidate" \
-  "$RECOVERY_SUITE RecoveryTests.test_concurrent_access_restriction_is_retained_and_candidate_narrowed" bin/omarchy-autostart-hypr-write \
-  's|if \[\[ "$got_access" != "$want_access" \]\]; then|if false; then|'
+probe "recovery: publication is private before any fingerprint or narrowing" \
+  "$ACCESS_SUITE AccessTests.test_publication_is_private_before_recovery_after_last_instant_restriction" bin/omarchy-autostart-hypr-write \
+  '/^    PUBLISH_IN_FLIGHT=true$/a\    "$CHMOD" 640 -- "$STAGEFILE"'
 probe "recovery: backup and rescue publication never replaces a collision" \
   "$RECOVERY_SUITE RecoveryTests.test_colliding_backup_name_preserves_both_states RecoveryTests.test_colliding_rescue_name_preserves_both_versions" bin/omarchy-autostart-hypr-write \
   's|"$LN" -P -T -- "$source"|"$LN" -f -P -T -- "$source"|'
@@ -1156,7 +1161,7 @@ probe "installer: source helper symlinks never reach chmod" "$INSTALL_SUITE" ins
   's|cp -r "$SOURCE/$item" "$STAGE/"|cp -rL "$SOURCE/$item" "$STAGE/"|
    s@ || -L "$SOURCE/bin/$item"@@
    /if \[\[ -n "$(find "$SOURCE\/bin"/,+3d'
-probe "access: the original group is preserved at final preparation" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
+probe "access: the original backup group is preserved" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|"$CHGRP" --reference="$TARGET_FD_PATH" -- "$destination"|true|'
 probe "access: inherited named ACLs are removed" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|"$SETFACL" --remove-all -- "$destination"|true|'
@@ -1166,9 +1171,9 @@ probe "access: pre-content metadata verification is not best effort" "$ACCESS_SU
   's|\[\[ "$actual" == "$target_access" \]\]|[[ -n "$actual" ]]|'
 probe "access: pending input never inherits original broad ACL" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   '/^    local candidate_private_access$/a\    prepare_access "$STAGEFILE"'
-probe "access: final preparation cannot ignore concurrent restriction" \
-  "$ACCESS_SUITE AccessTests.test_final_acl_preparation_is_confined_and_restriction_refuses" bin/omarchy-autostart-hypr-write \
-  '/^    prepare_access "$STAGEFILE"$/,+2s|\[\[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" \]\]|true|'
+probe "access: final candidate setup cannot reintroduce named readers" \
+  "$ACCESS_SUITE AccessTests.test_ordinary_publication_never_restores_broad_acl" bin/omarchy-autostart-hypr-write \
+  '/^    PUBLISH_IN_FLIGHT=true$/a\    "$SETFACL" -m u:65534:r-- -- "$STAGEFILE"'
 probe "access: staging directory cleanup must not leak pending objects" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
   's|"$RMDIR" -- "$STAGEDIR"|true|'
 probe "access: private directory must not inherit readable grants" "$ACCESS_SUITE" bin/omarchy-autostart-hypr-write \
@@ -1202,6 +1207,29 @@ probe "transactions: genuine failed writer start releases pending stdin" "$UI_SU
   '/^    function settleAutostartWrite() {$/,/^    }$/s|autostartWriteProc.pendingContent = ""|true|'
 probe "lua bytes: decimal UTF-8 bytes must not become Unicode codepoints" "$QML_SUITE" Model.js \
   's|out += "%" + ("0" + code.toString(16)).slice(-2);|out += encodeURIComponent(String.fromCharCode(code));|'
+probe "desktop Exec: each literal argument must be shellquoted" "$QML_SUITE" Model.js \
+  's|out.push(shellQuote(argv\[i\]))|out.push(argv[i])|'
+probe "desktop Exec: literal arguments survive the real login shell" "$EXEC_SUITE" Model.js \
+  's|out.push(shellQuote(argv\[i\]))|out.push(argv[i])|'
+probe "desktop Exec: unknown field codes fail closed" "$QML_SUITE" Model.js \
+  's|if (value.charAt(++j) !== "%") return null;|if (value.charAt(++j) !== "%") continue;|'
+probe "desktop Exec: partial quoting fails closed" "$QML_SUITE" Model.js \
+  's|if (!closed \|\| (quoted && i < text.length && !/\[ \\t\]/.test(text.charAt(i)))) return null;|if (!closed) return null;|'
+probe "clipboard: byte cap is producer-side and enforced" "$CLIPBOARD_SUITE" bin/omarchy-autostart-clipboard \
+  's|8193|65537|g
+   s|8192|65536|g'
+probe "clipboard: a slow trickle still has a total deadline" "$CLIPBOARD_SUITE" bin/omarchy-autostart-clipboard \
+  's|--signal=KILL 2|--signal=KILL 20|'
+probe "paste: keyboard input never reaches native clipboard paste" "$PASTE_SUITE" SafeTextField.qml \
+  's|if (event.matches(StandardKey.Paste)) {|if (false) {|'
+probe "paste: changed drafts discard an older clipboard answer" "$PASTE_SUITE" SafeTextField.qml \
+  's|pasteRevision !== saved.revision \|\| text !== saved.text|false|
+   s|cursorPosition !== saved.cursor \|\| selectionStart !== saved.start|false|
+   s|selectionEnd !== saved.end|false|'
+probe "mutation output: output names are exclusive, never truncating" "$OUTPUT_SUITE" test/run-mutations-parallel.py \
+  's|os.O_EXCL \| os.O_NOFOLLOW \| os.O_RDWR|os.O_TRUNC \| os.O_RDWR|'
+probe "mutation output: parent symlinks are refused" "$OUTPUT_SUITE" test/run-mutations-parallel.py \
+  's|os.O_DIRECTORY \| os.O_NOFOLLOW|os.O_DIRECTORY|'
 
 printf '\nmutation probes: total=%d failed=%d\n' "$run" "$failed"
 if (( skipped > 0 )); then

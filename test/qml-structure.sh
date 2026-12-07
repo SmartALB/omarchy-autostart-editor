@@ -326,7 +326,7 @@ $f:$((i + 1)): ${line}"
         hits_5b="$hits_5b
 $f:$((i + 1)): ${line} (no Runners { id: ... } declaration found in this file)"
       else
-        helper_anchor_pat="^${runners_id}[[:space:]]*\.[[:space:]]*(runner|runnerOut|runnerErr|tool|toolArgv)\("
+         helper_anchor_pat="^${runners_id}[[:space:]]*\.[[:space:]]*(runner|runnerOut|runnerErr|tool|toolArgv|clipboardArgv)\("
         if [[ ! "$candidate" =~ $helper_anchor_pat ]]; then
           hits_5b="$hits_5b
 $f:$((i + 1)): ${line}"
@@ -368,7 +368,7 @@ for f in $(qml_files); do
       hits_5c="$hits_5c
 $f:$((i + 1)): ${line} (no Runners { id: ... } declaration found in this file)"
     else
-      assign_anchor_pat="^${runners_id}[[:space:]]*\.[[:space:]]*(runner|runnerOut|runnerErr|tool|toolArgv)\("
+       assign_anchor_pat="^${runners_id}[[:space:]]*\.[[:space:]]*(runner|runnerOut|runnerErr|tool|toolArgv|clipboardArgv)\("
       [[ "$rhs" =~ $assign_anchor_pat ]] || hits_5c="$hits_5c
 $f:$((i + 1)): ${line}"
     fi
@@ -2032,7 +2032,7 @@ else
       "Panel.qml never reads applicationPicker.popupOpen"
 fi
 stripped_picker="$(strip_comments ApplicationPicker.qml)"
-if grep -qE 'SearchableDropdown[[:space:]]*\{' <<<"$stripped_picker" \
+if grep -qE 'SafeSearchDropdown[[:space:]]*\{' <<<"$stripped_picker" \
    && grep -qE 'Model\.applicationPickerOptions\(' <<<"$stripped_picker"; then
   ok "application picker: searchable virtualized control uses Model options"
 else

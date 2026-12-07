@@ -957,8 +957,8 @@ test_write_publishes_a_good_candidate() {
               "$(cmp -s "$SANDBOX/expected.lua" "$(autostart_path)" \
                  && echo identical || echo DIFFERENT)" "identical"
     assert_nothing_staged "write: nothing is left staged after a publish"
-    assert_eq "write: the mode of the original is kept" \
-              "$(stat -c %a "$(autostart_path)")" "644"
+    assert_eq "write: the new publication is permanently owner-private" \
+              "$(stat -c %a "$(autostart_path)")" "600"
     # ATOMIC means the rename happens within one filesystem, which means the
     # staged file has to live in the DESTINATION's directory -- a $TMPDIR stage
     # would turn `mv` into a copy-then-unlink with a window in which
@@ -2276,9 +2276,9 @@ test_install_copies_the_plugin_into_the_sandbox() {
     for f in manifest.json README.md LICENSE preview.png \
              screenshots/overview.png screenshots/application-search.png \
              screenshots/edit-entry.png BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
-             Runners.qml Model.js bin/omarchy-autostart-apps \
+             SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js bin/omarchy-autostart-apps \
              bin/omarchy-autostart-windows \
-             bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write; do
+             bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write bin/omarchy-autostart-clipboard; do
         assert_eq "install: $f arrived" \
                   "$([[ -f "$target/$f" ]] && echo yes || echo no)" "yes"
     done
@@ -2315,7 +2315,7 @@ test_install_refuses_an_incomplete_source_without_replacing_the_target() {
     mkdir -p "$broken"
     local item
     for item in install manifest.json README.md LICENSE CHECKLIST.md preview.png \
-                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js bin; do
         cp -r "$root/$item" "$broken/"
     done
     rm "$broken/ApplicationPicker.qml"
@@ -2436,7 +2436,7 @@ test_install_removes_what_the_plugin_no_longer_ships() {
     mkdir -p "$ref"
     local item
     for item in manifest.json README.md LICENSE CHECKLIST.md preview.png screenshots \
-                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js bin; do
         [[ -e "$root/$item" ]] || continue
         cp -r "$root/$item" "$ref/"
     done

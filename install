@@ -149,7 +149,7 @@ else
     # Now that the directory is REPLACED rather than merged, this list is the
     # whole of what gets installed -- which is what makes it worth reading.
     for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
-                Runners.qml Model.js; do
+                SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js; do
         if [[ ! -f "$SOURCE/$item" || -L "$SOURCE/$item" ]]; then
             echo "install: required plugin file is missing or not a file: $item" >&2
             exit 1
@@ -160,7 +160,7 @@ else
         exit 1
     fi
     for item in omarchy-autostart-apps omarchy-autostart-windows \
-                omarchy-autostart-hypr omarchy-autostart-hypr-write; do
+                omarchy-autostart-hypr omarchy-autostart-hypr-write omarchy-autostart-clipboard; do
         if [[ ! -f "$SOURCE/bin/$item" || -L "$SOURCE/bin/$item" ]]; then
             echo "install: required helper is missing or not a file: bin/$item" >&2
             exit 1
@@ -171,7 +171,8 @@ else
         exit 1
     fi
     for item in manifest.json README.md LICENSE CHECKLIST.md preview.png screenshots \
-                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml Runners.qml Model.js bin; do
+                BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
+                SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js bin; do
         [[ -e "$SOURCE/$item" ]] || continue
         if [[ -L "$SOURCE/$item" ]]; then
             echo "install: refusing source symlink: $item" >&2
@@ -186,8 +187,8 @@ else
         chmod +x "$STAGE"/bin/*
     fi
     for item in manifest.json BarWidget.qml Panel.qml ApplicationPicker.qml ActivationKeyGuard.qml \
-                Runners.qml Model.js bin/omarchy-autostart-apps bin/omarchy-autostart-windows \
-                bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write; do
+                SafeTextField.qml SafeSearchDropdown.qml Runners.qml Model.js bin/omarchy-autostart-apps bin/omarchy-autostart-windows \
+                bin/omarchy-autostart-hypr bin/omarchy-autostart-hypr-write bin/omarchy-autostart-clipboard; do
         [[ -f "$STAGE/$item" && ! -L "$STAGE/$item" ]] \
             || { echo "install: incomplete staged plugin: $item" >&2; exit 1; }
     done

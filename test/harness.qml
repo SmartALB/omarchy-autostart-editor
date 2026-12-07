@@ -42,24 +42,80 @@ QtObject {
 
         try {
             // --- stripFieldCodes ----------------------------------------------
-            check("stripFieldCodes: %U goes",        Model.stripFieldCodes("editor %U"), "editor");
-            check("stripFieldCodes: %F goes",        Model.stripFieldCodes("gimp %F"), "gimp");
-            check("stripFieldCodes: %i %c %k go",    Model.stripFieldCodes("app %i %c %k"), "app");
+            check("stripFieldCodes: %U goes",        Model.stripFieldCodes("editor %U"), "'editor'");
+            check("stripFieldCodes: %F goes",        Model.stripFieldCodes("gimp %F"), "'gimp'");
+            check("stripFieldCodes: unresolved context fields refuse", Model.stripFieldCodes("app %i %c %k"), "");
             check("stripFieldCodes: %f in the middle",
-                  Model.stripFieldCodes("app %f --flag"), "app --flag");
+                  Model.stripFieldCodes("app %f --flag"), "'app' '--flag'");
             check("stripFieldCodes: %% survives as a literal percent",
-                  Model.stripFieldCodes("app %% x"), "app % x");
-            check("stripFieldCodes: an unknown code is left alone",
-                  Model.stripFieldCodes("app %z"), "app %z");
+                  Model.stripFieldCodes("app %% x"), "'app' '%' 'x'");
+            check("stripFieldCodes: an unknown code refuses",
+                  Model.stripFieldCodes("app %z"), "");
             check("stripFieldCodes: quoted arguments survive",
                   Model.stripFieldCodes('nimbus --app=https://a.example/ %U'),
-                  "nimbus --app=https://a.example/");
+                  "'nimbus' '--app=https://a.example/'");
             check("stripFieldCodes: nothing to strip",
-                  Model.stripFieldCodes("modelbox"), "modelbox");
+                  Model.stripFieldCodes("modelbox"), "'modelbox'");
+            function desktopLiteral(value) {
+                return '"' + value.replace(/[\\"`$]/g, "\\$&").replace(/\\/g, "\\\\") + '"';
+            }
+            check("Exec: two escaping layers preserve literal dollar",
+                  Model.stripFieldCodes('app "\\\\$HOME"'), "'app' '$HOME'");
+            check("Exec: backticks are literal arguments",
+                  Model.stripFieldCodes("app " + desktopLiteral("`touch /tmp/not-run`")),
+                  "'app' '`touch /tmp/not-run`'");
+            check("Exec: shell substitution is literal",
+                  Model.stripFieldCodes("app " + desktopLiteral("$(touch /tmp/not-run)")),
+                  "'app' '$(touch /tmp/not-run)'");
+            check("Exec: semicolon and spaces remain one argument",
+                  Model.stripFieldCodes('app "x;  y"'), "'app' 'x;  y'");
+            check("Exec: empty arguments retained", Model.stripFieldCodes('app ""'), "'app' ''");
+            check("Exec: apostrophe is shellquoted",
+                  Model.stripFieldCodes('app "O\'Reilly"'), "'app' 'O'\\''Reilly'");
+            check("Exec: double quote preserved through both escapes",
+                  Model.stripFieldCodes("app " + desktopLiteral('a"b')), "'app' 'a\"b'");
+            check("Exec: backslash preserved through both escapes",
+                  Model.stripFieldCodes("app " + desktopLiteral("a\\b")), "'app' 'a\\b'");
+            check("Exec: quoted executable binary matching",
+                  Model.commandProgram(Model.stripFieldCodes('"/opt/Some App/app" %U')), "app");
+            check("Exec: quoted volatile path warning",
+                  Model.commandIsUnstablePath(Model.stripFieldCodes('"/tmp/Some App/app"')), true);
+            check("Exec: unknown code refused", Model.desktopExecArgv("app %z"), null);
+            check("Exec: trailing percent refused", Model.desktopExecArgv("app %"), null);
+            check("Exec: multiple file placeholders refused", Model.desktopExecArgv("app %f %U"), null);
+            check("Exec: embedded file placeholder refused", Model.desktopExecArgv("app --file=%f"), null);
+            check("Exec: quoted file placeholder refused", Model.desktopExecArgv('app "%f"'), null);
+            check("Exec: unknown string escape refused", Model.desktopExecArgv("app \\q"), null);
+            check("Exec: unfinished quote refused", Model.desktopExecArgv('app "x'), null);
+            check("Exec: unescaped dollar refused", Model.desktopExecArgv('app "$HOME"'), null);
+            check("Exec: unescaped backtick refused", Model.desktopExecArgv('app "`id`"'), null);
+            check("Exec: unquoted shell operator refused", Model.desktopExecArgv("app x;id"), null);
+            check("Exec: partial quotes refused", Model.desktopExecArgv('app --x="y"'), null);
+            check("Exec: closing quote must end the argument", Model.desktopExecArgv('app "x"y'), null);
+            check("Exec: shell single quotes refused", Model.desktopExecArgv("app 'x'"), null);
+            check("Exec: empty executable refused", Model.desktopExecArgv('"" arg'), null);
+            check("Exec: executable assignment refused", Model.desktopExecArgv("A=B app"), null);
+            check("Exec: literal percent is never re-expanded",
+                  Model.stripFieldCodes("app %%f"), "'app' '%f'");
+            check("Exec: invalid entries not offered",
+                  Model.applicationPickerOptions([{exec:"app $(bad)",name:"bad"}]).length, 0);
+            var literalExec = Model.commandFromApp({exec:"app " + desktopLiteral("$HOME `id`")});
+            check("Exec: immediate Lua retains literal quoting",
+                  Model.parseAutostartLua(Model.autostartLine(literalExec, 0))[0].command, literalExec);
+            check("Exec: delayed Lua retains literal quoting",
+                  Model.parseAutostartLua(Model.autostartLine(literalExec, 5))[0].command, literalExec);
+            check("comparison: double quoted non-special backslash survives",
+                  Model.commandNormalized('app "\\q"') === Model.commandNormalized("app 'q'"), false);
+            check("comparison: unquoted tilde is not a literal",
+                  Model.commandNormalized("app ~") === Model.commandNormalized("app '~'"), false);
+            check("comparison: shell comment is not a literal",
+                  Model.commandNormalized("app #comment") === Model.commandNormalized("app '#comment'"), false);
+            check("comparison: glob bracket is not a literal",
+                  Model.commandNormalized("app [xy]") === Model.commandNormalized("app '[xy]'"), false);
 
             // --- PWA commands and start delays --------------------------------
-            var outlookCommand = "brave --app=https://outlook.office.com/mail/";
-            var outlookPicked = Model.commandFromApp({name: "Outlook (Brave)", exec: outlookCommand});
+            var outlookCommand = "'brave' '--app=https://outlook.office.com/mail/'";
+            var outlookPicked = Model.commandFromApp({name: "Outlook (Brave)", exec: "brave --app=https://outlook.office.com/mail/"});
             check("Outlook PWA: picker preserves app URL", outlookPicked, outlookCommand);
             var outlookAdded = Model.autostartApply('o.launch_on_start("notes")\n',
                                                     {action: "add", command: outlookPicked});
@@ -68,10 +124,11 @@ QtObject {
                   Model.parseAutostartLua(outlookAdded.text)[0].command, "notes");
             check("Outlook PWA: Lua roundtrip preserves app URL",
                   Model.parseAutostartLua(outlookAdded.text)[1].command, outlookCommand);
-            var installedPwa = '/opt/brave-bin/brave --profile-directory="Profile 1" --app-id=test-app';
+            var installedPwaExec = '/opt/brave-bin/brave "--profile-directory=Profile 1" --app-id=test-app';
+            var installedPwa = "'/opt/brave-bin/brave' '--profile-directory=Profile 1' '--app-id=test-app'";
             check("Brave PWA: profile and app ID survive Lua roundtrip",
                   Model.parseAutostartLua(Model.autostartApply("", {action: "add",
-                      command: Model.commandFromApp({exec: installedPwa})}).text)[0].command,
+                       command: Model.commandFromApp({exec: installedPwaExec})}).text)[0].command,
                   installedPwa);
 
             var delayedOutlook = Model.autostartApply(outlookAdded.text,
@@ -633,9 +690,9 @@ QtObject {
             // it, because Exec= is a guess. The assertion that the two callers
             // agreed went with the other one.
             check("commandFromApp: the field codes are stripped",
-                  Model.commandFromApp({ exec: "nimbus %U" }), "nimbus");
+                  Model.commandFromApp({ exec: "nimbus %U" }), "'nimbus'");
             check("commandFromApp: an escaped percent survives",
-                  Model.commandFromApp({ exec: "printf 100%% %f" }), "printf 100%");
+                  Model.commandFromApp({ exec: "printf 100%% %f" }), "'printf' '100%'");
             check("commandFromApp: no exec at all gives an empty command",
                   Model.commandFromApp({ name: "x" }), "");
             check("commandFromApp: nothing at all gives an empty command",
@@ -654,9 +711,9 @@ QtObject {
             check("application picker: options are sorted by label",
                   pickerOptions[0].label, "Alpha");
             check("application picker: cleaned command is the value",
-                  pickerOptions[0].value, "alpha --flag");
+                  pickerOptions[0].value, "'alpha' '--flag'");
             check("application picker: command is searchable as description",
-                  pickerOptions[0].description, "alpha --flag");
+                  pickerOptions[0].description, "'alpha' '--flag'");
             check("application picker: input is not mutated",
                   pickerInput[1].exec, "alpha --flag %f");
             check("application picker: absent input is safe",
@@ -1327,60 +1384,60 @@ QtObject {
             // --- one assertion per row of the measured table ------------------
             check("candidates row: org.example.chatterbox",
                   rendered(forWindow("org.example.chatterbox", "/usr/bin/Chatterbox", "Chatterbox")),
-                  "desktop-binary|Chatterbox|Chatterbox --|!program-already-present"
+                   "desktop-binary|Chatterbox|'Chatterbox' '--'|!program-already-present"
                   + "  ,  running||/usr/bin/Chatterbox|!program-already-present");
             check("candidates row: org.vaultkey.Vaultkey",
                   rendered(forWindow("org.vaultkey.Vaultkey", "/usr/bin/vaultkey", "vaultkey")),
-                  "desktop-binary|Vaultkey|vaultkey"
+                   "desktop-binary|Vaultkey|'vaultkey'"
                   + "  ,  running||/usr/bin/vaultkey");
             check("candidates row: notes-app",
                   rendered(forWindow("notes-app", "/opt/notes-app/notes-app",
                                      "notes-app")),
-                  "desktop-binary|Notes App|notes-app --gtk-version=3"
+                   "desktop-binary|Notes App|'notes-app' '--gtk-version=3'"
                   + "|!program-already-present"
                   + "  ,  running||/opt/notes-app/notes-app|!program-already-present");
             check("candidates row: msgbox",
                   rendered(forWindow("msgbox", "/usr/lib/msgbox-desktop/msgbox-desktop",
                                      "msgbox-desktop")),
-                  "desktop-class|Msgbox|msgbox-desktop --"
+                   "desktop-class|Msgbox|'msgbox-desktop' '--'"
                   + "  ,  running||/usr/lib/msgbox-desktop/msgbox-desktop");
             check("candidates row: Termpane",
                   rendered(forWindow("Termpane", "/usr/bin/termpane --working-directory=/home/user",
                                      "termpane")),
-                  "desktop-class|Termpane|termpane"
+                   "desktop-class|Termpane|'termpane'"
                   + "  ,  running||/usr/bin/termpane --working-directory=/home/user");
             check("candidates row: com.example.modelbox",
                   rendered(forWindow("com.example.modelbox", "/tmp/.mount_modelbFjMMHD/modelbox",
                                      "modelbox")),
-                  "desktop-binary|Modelbox|modelbox|!already-present"
+                   "desktop-binary|Modelbox|'modelbox'|!already-present"
                   + "  ,  running||/tmp/.mount_modelbFjMMHD/modelbox"
                   + "|!unstable-path+program-already-present");
             check("candidates row: nimbus-browser",
                   rendered(forWindow("nimbus-browser", nimbusRunning, "nimbus")),
-                  "desktop-class|Nimbus|nimbus|!already-present"
-                  + "  ,  desktop-binary|Music (Web)|/opt/nimbus-bin/nimbus"
-                  + " --profile-directory=Default --app-id=examplemusicappidaaaaaaaaaaaaaaa"
+                   "desktop-class|Nimbus|'nimbus'|!already-present"
+                   + "  ,  desktop-binary|Music (Web)|'/opt/nimbus-bin/nimbus'"
+                   + " '--profile-directory=Default' '--app-id=examplemusicappidaaaaaaaaaaaaaaa'"
                   + "|!program-already-present"
-                  + "  ,  desktop-binary|Webmail (Nimbus)|nimbus"
-                  + " --app=https://mail.example.com/mail/|!already-present"
+                   + "  ,  desktop-binary|Webmail (Nimbus)|'nimbus'"
+                   + " '--app=https://mail.example.com/mail/'|!already-present"
                   + "  ,  running||" + nimbusRunning + "|!program-already-present");
             check("candidates row: nimbus-mail.example.com__mail_-Default",
                   rendered(forWindow("nimbus-mail.example.com__mail_-Default", nimbusRunning, "nimbus")),
-                  "desktop-binary|Webmail (Nimbus)|nimbus"
-                  + " --app=https://mail.example.com/mail/|!already-present"
-                  + "  ,  desktop-binary|Music (Web)|/opt/nimbus-bin/nimbus"
-                  + " --profile-directory=Default --app-id=examplemusicappidaaaaaaaaaaaaaaa"
+                   "desktop-binary|Webmail (Nimbus)|'nimbus'"
+                   + " '--app=https://mail.example.com/mail/'|!already-present"
+                   + "  ,  desktop-binary|Music (Web)|'/opt/nimbus-bin/nimbus'"
+                   + " '--profile-directory=Default' '--app-id=examplemusicappidaaaaaaaaaaaaaaa'"
                   + "|!program-already-present"
-                  + "  ,  desktop-binary|Nimbus|nimbus|!already-present"
+                   + "  ,  desktop-binary|Nimbus|'nimbus'|!already-present"
                   + "  ,  running||" + nimbusRunning + "|!program-already-present");
             check("candidates row: nimbus-chat.example.org__-Default",
                   rendered(forWindow("nimbus-chat.example.org__-Default", nimbusRunning, "nimbus")),
-                  "desktop-binary|Music (Web)|/opt/nimbus-bin/nimbus"
-                  + " --profile-directory=Default --app-id=examplemusicappidaaaaaaaaaaaaaaa"
+                   "desktop-binary|Music (Web)|'/opt/nimbus-bin/nimbus'"
+                   + " '--profile-directory=Default' '--app-id=examplemusicappidaaaaaaaaaaaaaaa'"
                   + "|!program-already-present"
-                  + "  ,  desktop-binary|Webmail (Nimbus)|nimbus"
-                  + " --app=https://mail.example.com/mail/|!already-present"
-                  + "  ,  desktop-binary|Nimbus|nimbus|!already-present"
+                   + "  ,  desktop-binary|Webmail (Nimbus)|'nimbus'"
+                   + " '--app=https://mail.example.com/mail/'|!already-present"
+                   + "  ,  desktop-binary|Nimbus|'nimbus'|!already-present"
                   + "  ,  running||" + nimbusRunning + "|!program-already-present");
 
             // --- THE WEBMAIL CASE, named ------------------------------------
@@ -1392,7 +1449,7 @@ QtObject {
             // serving three windows at once.
             var webmail = forWindow("nimbus-mail.example.com__mail_-Default", nimbusRunning, "nimbus");
             check("webmail case: the top suggestion is the .desktop command",
-                  webmail[0].command, "nimbus --app=https://mail.example.com/mail/");
+                   webmail[0].command, "'nimbus' '--app=https://mail.example.com/mail/'");
             check("webmail case: and it is found by binary, not by class",
                   webmail[0].source, "desktop-binary");
             check("webmail case: it is NOT the /proc line",
@@ -1442,7 +1499,7 @@ QtObject {
             check("modelbox case: the duplicate warning is not suppressed by it",
                   modelbox[1].warnings.join("+"), "unstable-path+program-already-present");
             check("modelbox case: the .desktop suggestion above it has no path at all",
-                  modelbox[0].command, "modelbox");
+                   modelbox[0].command, "'modelbox'");
             check("modelbox case: /tmp is unstable",
                   Model.commandIsUnstablePath("/tmp/.mount_x/modelbox"), true);
             check("modelbox case: /run is unstable",
@@ -1508,7 +1565,7 @@ QtObject {
                   && (rendered(nimbusWindows[0]) !== rendered(nimbusWindows[2])), true);
             check("three windows: the top suggestion differs where the class does",
                   nimbusWindows[0][0].command + " / " + nimbusWindows[1][0].command,
-                  "nimbus / nimbus --app=https://mail.example.com/mail/");
+                   "'nimbus' / 'nimbus' '--app=https://mail.example.com/mail/'");
             check("three windows: all three report the identical running command",
                   nimbusWindows[0][nimbusWindows[0].length - 1].command
                   === nimbusWindows[1][nimbusWindows[1].length - 1].command
@@ -1539,8 +1596,8 @@ QtObject {
 
             // --- field codes never reach a suggestion -----------------------
             check("field codes: %U is gone from the Chatterbox suggestion",
-                  forWindow("org.example.chatterbox", "/usr/bin/Chatterbox", "Chatterbox")[0].command,
-                  "Chatterbox --");
+                   forWindow("org.example.chatterbox", "/usr/bin/Chatterbox", "Chatterbox")[0].command,
+                   "'Chatterbox' '--'");
             check("field codes: no suggestion for any measured window contains a percent sign",
                   (function() {
                       var all = [
@@ -1558,8 +1615,8 @@ QtObject {
                       return hits;
                   })(), 0);
             check("field codes: a %f suggestion arrives stripped",
-                  forWindow("org.vaultkey.Vaultkey", "/usr/bin/vaultkey", "vaultkey")[0].command,
-                  "vaultkey");
+                   forWindow("org.vaultkey.Vaultkey", "/usr/bin/vaultkey", "vaultkey")[0].command,
+                   "'vaultkey'");
 
             // --- the shape of the list itself -------------------------------
             //

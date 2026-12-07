@@ -17,9 +17,59 @@ import stat
 import subprocess
 import sys
 import tempfile
+import secrets
 
 ROOT = Path(__file__).resolve().parents[1]
 OMIT = {".git", "node_modules", "__pycache__"}
+
+class PrivateOutput:
+    """Held-directory operations: never truncate or follow an output name.
+
+    MUTATION_LOG_DIR is a pre-existing parent, not a reusable run directory.
+    No parent component may be a symlink or writable by unrelated users
+    (root-owned sticky shared directories are permitted).
+    """
+    def __init__(self, parent):
+        path = Path(parent).absolute()
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open("/", flags)
+        try:
+            for part in path.parts[1:]:
+                new = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = new
+                info = os.fstat(fd)
+                shared = info.st_mode & 0o022
+                sticky_root = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+                if info.st_uid not in (0, os.geteuid()) or (shared and not sticky_root):
+                    raise PermissionError("unsafe mutation output parent: " + str(path))
+            for _ in range(100):
+                name = "autostart-mutations-" + secrets.token_hex(16)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError("could not allocate unique mutation output")
+            self.fd = os.open(name, flags, dir_fd=fd)
+            info = os.fstat(self.fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                os.close(self.fd)
+                raise PermissionError("mutation output directory is not private")
+            self.path = path / name
+        finally:
+            os.close(fd)
+
+    def create(self, name):
+        if "/" in name or name in ("", ".", ".."):
+            raise ValueError("invalid output name")
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR,
+                     0o600, dir_fd=self.fd)
+        return os.fdopen(fd, "w+", encoding="utf-8")
+
+    def close(self):
+        os.close(self.fd)
 
 
 def fingerprint(root):
@@ -76,8 +126,9 @@ def main():
     names = registered()
     jobs = min(4, len(names))
     expected_source = fingerprint(ROOT)
-    directory = Path(os.environ.get("MUTATION_LOG_DIR", "/tmp/opencode/autostart-release-mutations"))
-    directory.mkdir(parents=True, exist_ok=True)
+    parent = os.environ.get("MUTATION_LOG_DIR", "/tmp/opencode")
+    directory = PrivateOutput(parent)
+    print("Private mutation output: " + str(directory.path), flush=True)
 
     def run(index):
         subset = names[index::jobs]
@@ -85,13 +136,13 @@ def main():
         pattern = "^(" + "|".join(escape(name) for name in subset) + ")$"
         with tempfile.TemporaryDirectory(
             prefix=f"autostart-mut-{index}-",
-            dir="/tmp/opencode" if Path("/tmp/opencode").is_dir() else None,
+            dir=directory.path,
         ) as temporary:
             tree = Path(temporary) / "source"
-            shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns(*OMIT))
+            shutil.copytree(ROOT, tree, symlinks=True, ignore=shutil.ignore_patterns(*OMIT))
             if fingerprint(tree) != expected_source:
                 raise RuntimeError("working tree changed while creating mutation copies; rerun")
-            with (directory / f"shard-{index}.log").open("w") as log:
+            with directory.create(f"shard-{index}.log") as log:
                 process = subprocess.Popen(
                     ["/bin/bash", "test/mutations.sh"], cwd=tree,
                     env={**os.environ, "PROBE_ONLY": pattern},
@@ -106,7 +157,9 @@ def main():
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
                     raise
-            text = (directory / f"shard-{index}.log").read_text()
+                log.flush()
+                log.seek(0)
+                text = log.read()
             match = re.search(r"mutation probes: total=(\d+) failed=(\d+)", text)
             report = {"shard": index, "expected": len(subset), "returncode": code,
                       "total": int(match[1]) if match else -1,
@@ -121,7 +174,9 @@ def main():
     summary = {"source_sha256": expected_source, "working_tree_unchanged": unchanged,
                "expected": len(names), "total": sum(r["total"] for r in reports),
                "failed": sum(r["failed"] for r in reports), "shards": reports}
-    (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+    with directory.create("summary.json") as output:
+        output.write(json.dumps(summary, indent=2))
+    directory.close()
     print("Aggregate mutation gate: " + json.dumps(summary), flush=True)
     good = unchanged and summary["total"] == len(names) and all(
         r["returncode"] == 0 and r["total"] == r["expected"] and r["failed"] == 0

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Clipboard transfers may never run synchronously in the shared QML engine.
+# Bound on the producer side before any collector/JSON parser sees the bytes.
+set -o pipefail
+PATH=
+export PATH
+export LC_ALL=C.UTF-8
+readonly TIMEOUT=/usr/bin/timeout
+readonly WLPASTE=/usr/bin/wl-paste
+readonly HEAD=/usr/bin/head
+readonly ICONV=/usr/bin/iconv
+readonly JQ=/usr/bin/jq
+selection=()
+case "${1:-}" in
+    "") ;;
+    --primary) selection=(--primary) ;;
+    *) exit 2 ;;
+esac
+result="$(
+    "$TIMEOUT" --signal=KILL 2 "$WLPASTE" --no-newline --type text "${selection[@]}" 2>/dev/null \
+        | "$HEAD" -c 8193 \
+        | "$ICONV" -f UTF-8 -t UTF-8 2>/dev/null \
+        | "$JQ" -Rs 'if utf8bytelength > 8192 or contains("\u0000")
+            then error("clipboard refused") else {ok:true,text:.} end' 2>/dev/null
+)" || { printf '{"ok":false,"error":"Clipboard unavailable, invalid, too large or timed out"}\n'; exit 1; }
+printf '%s\n' "$result"

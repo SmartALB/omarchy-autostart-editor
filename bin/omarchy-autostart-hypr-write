@@ -442,10 +442,10 @@ access_metadata() {
     printf '%s\n%s\n' "$fields" "$acl"
 }
 
-# Apply and verify original access on an EMPTY backup scratch file, or on a
-# populated candidate confined inside the verified owner-only staging directory.
-# Never use this on unconfined pending bytes. chmod alone could unmask inherited
-# named entries, and group/ACL operations may fail part way through preparation.
+# Apply and verify original access only on an EMPTY backup scratch file.
+# Never use this on a candidate: published pending bytes remain owner-private.
+# chmod alone could unmask inherited named entries, and group/ACL operations
+# may fail part way through preparation.
 prepare_access() {
     local destination="$1" actual
     "$SETFACL" --remove-all -- "$destination" \
@@ -1080,18 +1080,18 @@ cmd_write() {
 
     # The seam, and nothing but a delay. See PUBLISH_DELAY.
     publish_delay
-    # Establish current access only AFTER all pending content has been read,
-    # syntax checked and privately staged. Final preparation stays behind the
-    # verified 0700 directory even if the original changes during preparation.
+    # Never publish pending content under a remembered access policy.
+    # External ACL edits cannot be serialized by our plugin lock; even an
+    # immediate post-exchange narrowing cannot revoke an already-open FD.
+    # Publish permanently owner-private, including the entire recovery phase.
     [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
         || err "stale" "$TARGET access permissions changed while it was being written; nothing was written"
     [[ "$(access_metadata "$STAGEFILE")" == "$candidate_private_access" ]] \
         || err "write-failed" "pending candidate access changed before final preparation"
-    prepare_access "$STAGEFILE"
-    [[ "$(access_metadata "$TARGET_FD_PATH")" == "$target_access" ]] \
-        || err "stale" "$TARGET access permissions changed during final preparation; nothing was written"
-    [[ "$(access_metadata "$STAGEFILE")" == "$target_access" ]] \
-        || err "write-failed" "replacement access permissions changed before publication; nothing was written"
+    [[ "$("$STAT" -c '%u:%a' -- "$STAGEFILE")" == "$EUID:600" \
+       && "$("$GETFACL" --access --omit-header --numeric --no-effective -- "$STAGEFILE")" \
+          == $'user::rw-\ngroup::---\nother::---' ]] \
+        || err "write-failed" "publication candidate is not owner-only; nothing was written"
 
     # THE PUBLISH, AS AN EXCHANGE RATHER THAN A ONE-WAY RENAME, and this is
     # the answer to the second finding.
@@ -1210,7 +1210,7 @@ cmd_write() {
     # preserved instead of discarded; the panel words it for the user.
     ok --argjson m "$mtime" --arg b "$backup_path" --arg r "$RESCUED_PATH" --arg d "$DISPLACED_PATH" \
        --arg p "$publish_mode" \
-       '{ok:true,mtime:$m,backup:$b,rescued:$r,displaced:$d,publish:$p}'
+       '{ok:true,mtime:$m,backup:$b,rescued:$r,displaced:$d,publish:$p,access:"owner-only"}'
 }
 
 usage() {

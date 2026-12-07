@@ -100,7 +100,7 @@ Item {
     readonly property string toolPath: "/usr/bin:/bin"
     readonly property var toolEnvPass: ["HOME", "XDG_CONFIG_HOME",
         "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE", "LANG", "TMPDIR"]
+        "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "LANG", "TMPDIR"]
 
     // A variable that is not set stays UNSET rather than arriving as an empty
     // string. "Absent" is the honest translation of absent, and it is also
@@ -226,5 +226,10 @@ Item {
     function toolArgv(name, args) {
         return [root.binTimeout, "-k", "5", String(root.shellSeconds),
                 root.binDir + name].concat(args || [])
+    }
+
+    function clipboardArgv(primary) {
+        return [root.binTimeout, "--signal=KILL", "3", root.binBash,
+                root.binDir + "omarchy-autostart-clipboard"].concat(primary ? ["--primary"] : []);
     }
 }

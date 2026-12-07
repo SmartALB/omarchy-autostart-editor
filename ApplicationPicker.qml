@@ -3,10 +3,9 @@ import qs.Commons
 import qs.Ui
 import "Model.js" as Model
 
-// Searchable, virtualized application picker. SearchableDropdown uses a
-// ListView internally, so a machine with thousands of desktop entries creates
-// only the visible rows instead of one delegate per application.
-SearchableDropdown {
+// Searchable, virtualized picker with an explicitly bounded paste surface.
+// SafeSearchDropdown uses a ListView, not one delegate per installed app.
+SafeSearchDropdown {
     id: root
 
     property var applications: []

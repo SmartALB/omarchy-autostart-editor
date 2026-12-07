@@ -577,6 +577,8 @@ Panel {
             return
         }
         root.autostartMessage = Model.autostartWrittenText(envelope.rescued)
+        if (envelope.access === "owner-only")
+            root.autostartMessage += " The saved file is owner-only (0600)."
         root.writeEpoch += 1
         var changedUi = autostartWriteProc.sentRevision !== root.addDraftRevision
                      || autostartWriteProc.sentSession !== root.uiSession
@@ -1331,7 +1333,7 @@ Panel {
                                         visible: root.autostartWritable
                                                  && root.autostartEditLine === hyprEntryRow.entry.line
 
-                                        TextField {
+                                        SafeTextField {
                                             id: editCommandField
                                             width: Math.max(Style.space(80),
                                                             body.width
@@ -1404,7 +1406,7 @@ Panel {
                                             font.pixelSize: Style.font.body
                                             anchors.verticalCenter: parent.verticalCenter
                                          }
-                                         TextField {
+                                         SafeTextField {
                                              id: editDelayField
                                              width: Style.space(85)
                                             text: root.autostartEditDelay
@@ -1483,7 +1485,7 @@ Panel {
                                     width: autostartAdd.width
                                     spacing: Style.spacing.controlGap
 
-                                    TextField {
+                                    SafeTextField {
                                         id: addCommandField
                                         // The running-programs button's width
                                         // and its gap come off only while it
@@ -1606,7 +1608,7 @@ Panel {
                                         font.pixelSize: Style.font.body
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
-                                     TextField {
+                                     SafeTextField {
                                          id: addDelayField
                                          width: Style.space(85)
                                         text: root.autostartNewDelay

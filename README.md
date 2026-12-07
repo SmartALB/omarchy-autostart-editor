@@ -196,17 +196,23 @@ copies, like rescued versions, are **not automatically pruned**. They cost one
 additional retained original per successful save; remove them manually only
 when no editor or other writer can still be using those versions.
 
-Detected concurrent access changes are reported as a rescue and the held
-candidate is narrowed to owner-only access. This is post-exchange detection:
-it does not claim an atomic ACL transaction with non-cooperating external
-editors or eliminate the final metadata-check/exchange window.
+**Every newly saved file remains owner-only (`0600`, base ACL only).** The
+writer never restores remembered group or named-user read access, even on an
+ordinary successful save. This deliberate conservative policy prevents exposure
+of new bytes during the exchange, fingerprinting and recovery interval: later
+narrowing cannot revoke a descriptor already opened under broader access.
+Original access changes still produce a rescue. Other users or services that
+previously read this login file no longer receive that access on new saves;
+review this tradeoff before using the editor for a shared configuration.
+External edits are not serialized into an atomic ACL transaction.
 
 If interrupted during the exchange, cleanup
 only deletes a staged object still proven to be its own candidate; an ambiguous
 displaced version is retained and its path is printed instead.
 
-The replacement and published backup also preserve the original owner, group,
-mode and access ACL. Original bytes are first captured in an owner-only private
+The published backup preserves the original owner, group, mode and access ACL.
+The replacement deliberately does not preserve broader access. Original bytes
+are first captured in an owner-only private
 snapshot, checked against the validated fingerprint, access metadata and
 nanosecond change/modification times, then sealed read-only. Backup content is
 copied only from this snapshot, never by rereading the mutable original inode.
@@ -218,12 +224,11 @@ The pending replacement is created inside a verified owner-only `0700`
 directory on the destination filesystem. Its access ACL is exactly owner
 read/write (`0600`, no named entries) while stdin is read and syntax checked.
 The directory has no default ACL, and remains private throughout preparation.
-Only after content validation and a fresh original-access check does the
-populated candidate receive the original group and ACL; another original-access
-check follows. Even during this final preparation or a subsequent refusal,
-pending bytes remain behind the untraversable directory. Atomic exchange then
-moves the prepared inode into the public target name. This protects the
-pre-publication candidate, not the separately documented final exchange window.
+The populated candidate never receives the original broader ACL. After content
+validation and a fresh original-access check, atomic exchange moves this same
+owner-private inode into the target name. There is no temporary public-read
+phase or later ACL restoration. Pending bytes also remain behind the
+untraversable directory if the write is refused.
 Cleanup removes only an empty staging directory, never recursively deletes a
 potentially displaced original after an interrupted exchange.
 
@@ -235,6 +240,31 @@ The backup's original modification time is preserved too.
 
 A change takes effect **at your next login.** The plugin starts nothing and
 reloads nothing.
+
+### Installed application commands and clipboard
+
+Desktop `Exec` values are parsed using Desktop Entry string escaping followed
+by Exec argument quoting, **not shell syntax**. Each resulting argument,
+including the executable, is shell-single-quoted before it enters the login
+command. `$`, backticks and operators in literal arguments cannot become
+outer-shell expansions. Explicit interpreter applications (`sh -c ...`) still
+run the interpreter that their entry declares; this is not a sandbox.
+Malformed/partial quoting, unknown field codes, embedded or multiple file
+placeholders, and context-dependent `%c/%k/%i` are conservatively excluded
+instead of guessed. Standalone file placeholders and deprecated fields are
+removed; `%%` remains a literal percent. Manual command fields remain shell
+commands by design.
+
+Command, delay and picker-search fields intercept Ctrl+V, Shift+Insert and
+middle-button primary paste. They use an asynchronous `wl-paste` helper, not
+Qt's synchronous clipboard transfer: maximum **8192 UTF-8 bytes**, a **2-second
+total producer deadline**, and a **3-second outer process deadline**. Excess,
+invalid UTF-8, NUL, failed and timed-out transfers are refused, not truncated
+into commands. Single-line fields also refuse multiline clipboard text rather
+than silently dropping line breaks. Changed text, selection, cursor, focus or field lifetime
+invalidates pending results. Native context-menu paste is disabled; errors are
+shown on the focused field. `wl-paste` (package `wl-clipboard`) and `iconv` are
+needed for paste; if unavailable, typing and the remaining editor still work.
 
 ### What it needs
 
@@ -475,13 +505,22 @@ settle -- every claim that needs a running Hyprland session to confirm.
 
 ## Tests
 
-Run all twelve functional suites through one entry point; add the complete
+Run all sixteen functional suites through one entry point; add the complete
 mutation gate for release verification:
 
 ```bash
 ./test/run-all.sh
 ./test/run-all.sh --mutations
+# Parallel aggregate gate (isolated copies, full disjoint coverage):
+python3 -B test/run-mutations-parallel.py
 ```
+
+The parallel runner prints a unique private log directory and never reuses or
+truncates shared output names. `MUTATION_LOG_DIR`, if set, must be an existing
+safe **parent** for a new random `0700` run directory. Symlink parent components
+and unsafe writable parents are refused; shard logs and summary are created
+exclusively relative to a held directory descriptor. Keep the printed log path
+for review; no fixed `summary.json` location is assumed.
 
 ```bash
 ./test/run-tests.sh        # the bin/ scripts, the manifest, install/uninstall
@@ -494,6 +533,10 @@ python3 -B test/run-activation-tests.py   # Qt Quick keys + shipped Omarchy disp
 python3 -B test/run-draft-tests.py        # actual panel draft/read/save functions, I/O stubbed
 python3 -B test/test-write-access.py      # isolated group/ACL and failure-injection tests
 python3 -B test/test-recovery-integrity.py # signals, collisions, distinct history and suffix ordering
+python3 -B test/test-clipboard.py          # hostile producers: bytes, UTF-8 and total deadline
+python3 -B test/test-native-paste.py       # real keys, primary paste, picker and draft invalidation
+python3 -B test/test-mutation-output.py    # symlink/path replacement and exclusive log creation
+python3 -B test/test-desktop-exec.py       # actual shell argv through all immediate/delayed launchers
 ./test/run-ui-tests.sh                   # actual serialized read/write/failure lifecycle functions
 python3 -B test/qml-bindings.py           # complete QML files: syntax/duplicate-binding gate
 ./test/mutations.sh        # every test above, checked against its own mutation
